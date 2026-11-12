@@ -102,7 +102,7 @@ _get_failed_cond_reason() {
     local cond="$1" opts="${2:-}"
     [[ -z "$cond" ]] && cond="$(_get_opt cond "$opts")"
     if [[ -z "$_UNMET_COND" && -n "$cond" ]]; then
-        _eval_cond "$cond"
+        _eval_cond "$cond" || true
     fi
     local r="${_UNMET_COND:-unmet}"
     r="${r#!}"
@@ -184,9 +184,12 @@ _get_group_packages() {
             [[ -n "$p" ]] && printf '%s\n' "$p"
         done
     else
-        local conf_file
+        local conf_file b
         for conf_file in "$PACKAGES_DIR/$gname"/*.conf; do
-            [[ -f "$conf_file" ]] && basename "$conf_file" .conf
+            if [[ -f "$conf_file" ]]; then
+                b="${conf_file##*/}"
+                printf '%s\n' "${b%.conf}"
+            fi
         done
     fi
 }
@@ -295,8 +298,14 @@ _parse_section_header() {
     if [[ "$_psh_stype" == "template" ]]; then
         local _psh_tident="${_psh_rest%%:*}"
         local _psh_tflags="${_psh_rest#*:}"
-        [[ "$_psh_tflags" == "$_psh_rest" ]] && _psh_tflags="append"
-        _psh_tflags="${_psh_tflags//:/ }"
+        if [[ "$_psh_tflags" == "$_psh_rest" ]]; then
+            _psh_tflags="append"
+        else
+            local _f_kw
+            for _f_kw in once override disable append "cond:" "cond=" "post="; do
+                _psh_tflags="${_psh_tflags//:${_f_kw}/ ${_f_kw}}"
+            done
+        fi
         _out_type="template" _out_ident="$_psh_tident" _out_mod="$_psh_tflags" _out_valid=0
         return 0
     fi
@@ -330,13 +339,15 @@ _parse_section_header() {
     _out_type="$_psh_stype" _out_ident="$_psh_ident" _out_mod="$_psh_mod" _out_valid="$_psh_valid"
 }
 
+declare -A _CONF_PKG_DELETED=() _CONF_PKG_OVERRIDDEN=() _CONF_BASHRC_MOD=()
+
 _clear_pkg_keys() {
     local target="$1"
     local k
     if [[ ${#_CONF_PKG_KEYS[@]} -gt 0 ]]; then
         for k in "${!_CONF_PKG_KEYS[@]}"; do
             if [[ "$k" == "${target}:"* ]]; then
-                unset "_CONF_PKG_KEYS[$k]"
+                unset '_CONF_PKG_KEYS[$k]'
             fi
         done
     fi
@@ -360,6 +371,17 @@ _parse_single_conf_file() {
                 formatted_tmpl="# target: ${cur_ident:-$default_pkg} flags: ${cur_mod:-append}"$'\n'"$formatted_tmpl"
             fi
             if [[ "${_CONF_TMPL_DIS["$t_target"]:-0}" -ne 1 && "${_CONF_TMPL_DIS["$default_pkg"]:-0}" -ne 1 ]]; then
+                if [[ "$cur_mod" == *"override"* && -n "$default_pkg" && -n "${_CONF_TMPL_BUF["$default_pkg"]:-}" ]]; then
+                    local _kept="" _blk _rem="${_CONF_TMPL_BUF["$default_pkg"]}"
+                    while [[ "$_rem" == *"__TMPL_SEP__"* ]]; do
+                        _blk="${_rem%%__TMPL_SEP__*}"
+                        _rem="${_rem#*__TMPL_SEP__}"
+                        if [[ "${_blk%%$'\n'*}" != "# target: ${t_target} "* ]]; then
+                            _kept+="${_blk}__TMPL_SEP__"
+                        fi
+                    done
+                    _CONF_TMPL_BUF["$default_pkg"]="$_kept"
+                fi
                 _CONF_TMPL_BUF["$t_target"]+="${formatted_tmpl}__TMPL_SEP__"
                 if [[ "$t_target" != "$default_pkg" && -n "$default_pkg" ]]; then
                     _CONF_TMPL_BUF["$default_pkg"]+="${formatted_tmpl}__TMPL_SEP__"
@@ -409,6 +431,7 @@ _parse_single_conf_file() {
                 elif [[ "$cur_type" == "package" || "$cur_type" == "config" ]]; then
                     if [[ "$cur_mod" == "override" ]]; then
                         _clear_pkg_keys "$cur_ident"
+                        _CONF_PKG_OVERRIDDEN["$cur_ident"]=1
                         _CONF_PKG_DISABLED["$cur_ident"]=0
                     elif [[ "$cur_mod" == "disable" ]]; then
                         _clear_pkg_keys "$cur_ident"
@@ -419,11 +442,14 @@ _parse_single_conf_file() {
                 elif [[ "$cur_type" == "bashrc" ]]; then
                     if [[ "$cur_mod" == "override" ]]; then
                         _CONF_BASHRC_BUF["$cur_ident"]=""
+                        _CONF_BASHRC_MOD["$cur_ident"]="override"
                         _CONF_BASHRC_DIS["$cur_ident"]=0
                     elif [[ "$cur_mod" == "disable" ]]; then
                         _CONF_BASHRC_BUF["$cur_ident"]=""
+                        _CONF_BASHRC_MOD["$cur_ident"]="disable"
                         _CONF_BASHRC_DIS["$cur_ident"]=1
                     elif [[ "$cur_mod" == "append" ]]; then
+                        _CONF_BASHRC_MOD["$cur_ident"]="append"
                         _CONF_BASHRC_DIS["$cur_ident"]=0
                     fi
                 fi
@@ -453,9 +479,11 @@ _parse_single_conf_file() {
                 val="${val#"${val%%[![:space:]]*}"}"
                 val="${val%"${val##*[![:space:]]}"}"
                 if [[ "$val" == "!delete" ]]; then
-                    unset "_CONF_PKG_KEYS[${cur_ident}:${key}]"
+                    unset '_CONF_PKG_KEYS[${cur_ident}:${key}]'
+                    _CONF_PKG_DELETED["${cur_ident}:${key}"]=1
                     cur_last_key=""
                 else
+                    unset '_CONF_PKG_DELETED[${cur_ident}:${key}]'
                     _CONF_PKG_KEYS["${cur_ident}:${key}"]="$val"
                     cur_last_key="$key"
                 fi
@@ -464,7 +492,9 @@ _parse_single_conf_file() {
                 cont_val="${cont_val%"${cont_val##*[![:space:]]}"}"
                 if [[ -n "$cont_val" ]]; then
                     local existing="${_CONF_PKG_KEYS["${cur_ident}:${cur_last_key}"]:-}"
-                    if [[ "$existing" == *"," ]]; then
+                    if [[ -z "$existing" ]]; then
+                        _CONF_PKG_KEYS["${cur_ident}:${cur_last_key}"]="$cont_val"
+                    elif [[ "$existing" == *"," ]]; then
                         _CONF_PKG_KEYS["${cur_ident}:${cur_last_key}"]="${existing} ${cont_val}"
                     else
                         _CONF_PKG_KEYS["${cur_ident}:${cur_last_key}"]="${existing}, ${cont_val}"
@@ -489,35 +519,52 @@ _finalize_conf_caches() {
         group="${conf_file%/*}"; group="${group##*/}"
         target_key="${group}/${pkg}"
 
-        local p_name="${_CONF_PKG_KEYS["${pkg}:name"]:-${_CONF_PKG_KEYS["${target_key}:name"]:-$pkg}}"
-        local p_bin="${_CONF_PKG_KEYS["${pkg}:binaries"]:-${_CONF_PKG_KEYS["${target_key}:binaries"]:-${_CONF_PKG_KEYS["${pkg}:bin"]:-${_CONF_PKG_KEYS["${target_key}:bin"]:-$pkg}}}}"
-        local p_desc="${_CONF_PKG_KEYS["${pkg}:description"]:-${_CONF_PKG_KEYS["${target_key}:description"]:-${_CONF_PKG_KEYS["${pkg}:desc"]:-${_CONF_PKG_KEYS["${target_key}:desc"]:-}}}}"
-        local p_scope="${_CONF_PKG_KEYS["${pkg}:system"]:-${_CONF_PKG_KEYS["${target_key}:system"]:-${_CONF_PKG_KEYS["${pkg}:scope"]:-${_CONF_PKG_KEYS["${target_key}:scope"]:-system}}}}"
+        _get_pk() {
+            local _k="$1" _def="${2:-}"
+            if [[ "${_CONF_PKG_DELETED["${pkg}:${_k}"]:-0}" -eq 1 || "${_CONF_PKG_DELETED["${target_key}:${_k}"]:-0}" -eq 1 ]]; then
+                REPLY=""
+                return 0
+            fi
+            if [[ "${_CONF_PKG_OVERRIDDEN["$pkg"]:-0}" -eq 1 ]]; then
+                REPLY="${_CONF_PKG_KEYS["${pkg}:${_k}"]:-$_def}"
+            else
+                REPLY="${_CONF_PKG_KEYS["${pkg}:${_k}"]:-${_CONF_PKG_KEYS["${target_key}:${_k}"]:-$_def}}"
+            fi
+        }
+
+        _get_pk "name" "$pkg"; local p_name="$REPLY"
+        _get_pk "binaries"; local p_bin="$REPLY"
+        [[ -z "$p_bin" ]] && { _get_pk "bin" "$pkg"; p_bin="$REPLY"; }
+        _get_pk "description"; local p_desc="$REPLY"
+        [[ -z "$p_desc" ]] && { _get_pk "desc"; p_desc="$REPLY"; }
+        _get_pk "system"; local p_scope="$REPLY"
+        [[ -z "$p_scope" ]] && { _get_pk "scope" "system"; p_scope="$REPLY"; }
 
         local inst_specs="" pm tool
         for pm in apt dnf pacman apk; do
-            local val="${_CONF_PKG_KEYS["${pkg}:${pm}"]:-${_CONF_PKG_KEYS["${target_key}:${pm}"]:-}}"
-            [[ -n "$val" ]] && inst_specs+="${pm}:${val} "
+            _get_pk "$pm"; local val="$REPLY"
+            [[ -n "$val" ]] && inst_specs+="${pm}:\"${val}\" "
         done
         for tool in mise uv cargo go bun npm flatpak brew cmd; do
-            local spec="${_CONF_PKG_KEYS["${pkg}:${tool}"]:-${_CONF_PKG_KEYS["${target_key}:${tool}"]:-}}"
+            _get_pk "$tool"; local spec="$REPLY"
             [[ -n "$spec" ]] && inst_specs+="${tool}:\"${spec}\" "
         done
-        local p_install="${_CONF_PKG_KEYS["${pkg}:install"]:-${_CONF_PKG_KEYS["${target_key}:install"]:-}}"
+        _get_pk "install"; local p_install="$REPLY"
         [[ -n "$p_install" ]] && inst_specs+="${p_install} "
 
-        local cond_val="${_CONF_PKG_KEYS["${pkg}:cond"]:-${_CONF_PKG_KEYS["${target_key}:cond"]:-}}"
-        local alt_val="${_CONF_PKG_KEYS["${pkg}:alt"]:-${_CONF_PKG_KEYS["${target_key}:alt"]:-}}"
-        local needs_val="${_CONF_PKG_KEYS["${pkg}:needs"]:-${_CONF_PKG_KEYS["${target_key}:needs"]:-}}"
-        local opt_val="${_CONF_PKG_KEYS["${pkg}:optional"]:-${_CONF_PKG_KEYS["${target_key}:optional"]:-}}"
-        local rec_val="${_CONF_PKG_KEYS["${pkg}:recommended"]:-${_CONF_PKG_KEYS["${target_key}:recommended"]:-${_CONF_PKG_KEYS["${pkg}:rec"]:-${_CONF_PKG_KEYS["${target_key}:rec"]:-}}}}"
-        local dis_val="${_CONF_PKG_KEYS["${pkg}:disabled"]:-${_CONF_PKG_KEYS["${target_key}:disabled"]:-}}"
-        local p_opts="${_CONF_PKG_KEYS["${pkg}:options"]:-${_CONF_PKG_KEYS["${target_key}:options"]:-}}"
+        _get_pk "cond"; local cond_val="$REPLY"
+        _get_pk "alt"; local alt_val="$REPLY"
+        _get_pk "needs"; local needs_val="$REPLY"
+        _get_pk "optional"; local opt_val="$REPLY"
+        _get_pk "recommended"; local rec_val="$REPLY"
+        [[ -z "$rec_val" ]] && { _get_pk "rec"; rec_val="$REPLY"; }
+        _get_pk "disabled"; local dis_val="$REPLY"
+        _get_pk "options"; local p_opts="$REPLY"
 
         local opt_specs=""
-        [[ -n "$cond_val" ]] && opt_specs+="cond:${cond_val} "
-        [[ -n "$alt_val" ]] && opt_specs+="alt:${alt_val} "
-        [[ -n "$needs_val" ]] && opt_specs+="needs:${needs_val} "
+        [[ -n "$cond_val" ]] && opt_specs+="cond:\"${cond_val}\" "
+        [[ -n "$alt_val" ]] && opt_specs+="alt:\"${alt_val}\" "
+        [[ -n "$needs_val" ]] && opt_specs+="needs:\"${needs_val}\" "
         [[ "$opt_val" == true ]] && opt_specs+="optional:true "
         if [[ "$rec_val" == true ]]; then
             opt_specs+="recommended:true "
@@ -543,7 +590,13 @@ _finalize_conf_caches() {
         _CONF_PKG_OPTS["$conf_file"]="$opt_specs"
 
         if [[ "${_CONF_BASHRC_DIS["$pkg"]:-${_CONF_BASHRC_DIS["$target_key"]:-0}}" -ne 1 ]]; then
-            _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$pkg"]:-${_CONF_BASHRC_BUF["$target_key"]:-}}"
+            if [[ "${_CONF_BASHRC_MOD["$pkg"]:-}" == "override" ]]; then
+                _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$pkg"]:-}"
+            elif [[ -n "${_CONF_BASHRC_BUF["$pkg"]:-}" && "${_CONF_BASHRC_BUF["$pkg"]:-}" != "${_CONF_BASHRC_BUF["$target_key"]:-}" ]]; then
+                _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$target_key"]:-}${_CONF_BASHRC_BUF["$pkg"]}"
+            else
+                _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$target_key"]:-}"
+            fi
         else
             _CONF_BASHRC["$conf_file"]=""
         fi
@@ -620,8 +673,8 @@ _preload_all_manifests() {
         local conf_file
         for conf_file in "$pdir"/*/*.conf; do
             if [[ -f "$conf_file" ]]; then
-                local pkg_default
-                pkg_default="$(_get_default_pkg_name "$conf_file")"
+                local pkg_default="${conf_file#"$pdir/"}"
+                pkg_default="${pkg_default%.conf}"
                 _parse_single_conf_file "$conf_file" "$pkg_default"
             fi
         done
@@ -653,8 +706,8 @@ _preload_all_manifests() {
         local cconf
         for cconf in "$CUSTOM_PACKAGES_DIR"/*.conf "$CUSTOM_PACKAGES_DIR"/*/*.conf; do
             if [[ -f "$cconf" && "${cconf##*/}" != _* ]]; then
-                local cpkg_default
-                cpkg_default="$(_get_default_pkg_name "$cconf")"
+                local cpkg_default="${cconf##*/}"
+                cpkg_default="${cpkg_default%.conf}"
                 _parse_single_conf_file "$cconf" "$cpkg_default"
             fi
         done
@@ -668,8 +721,9 @@ _preload_all_manifests() {
 
     if [[ -n "${_CONF_PKG_KEYS["global:exclude"]:-}" ]]; then
         local raw_ep="${_CONF_PKG_KEYS["global:exclude"]//[()]/}"
-        local ep
-        for ep in ${raw_ep//,/ }; do
+        local _ep_arr=() ep
+        read -ra _ep_arr <<< "${raw_ep//,/ }"
+        for ep in "${_ep_arr[@]}"; do
             [[ -n "$ep" ]] && _CONF_PKG_DISABLED["$ep"]=1
         done
     fi
@@ -707,7 +761,10 @@ _preload_manifest_file() {
 
     if [[ -z "${_CONF_PARSED["$mfile"]:-}" ]]; then
         _parse_single_conf_file "$mfile" "$default_name"
-        _finalize_conf_caches "$PACKAGES_DIR"
+        _CONF_PARSED["$mfile"]=1
+        local _fdir="${mfile%/*}"
+        [[ -d "$_fdir" ]] && _finalize_conf_caches "$_fdir"
+        [[ -d "$PACKAGES_DIR" && "$_fdir" != "$PACKAGES_DIR"* ]] && _finalize_conf_caches "$PACKAGES_DIR"
     fi
 }
 
