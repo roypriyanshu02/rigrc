@@ -73,8 +73,8 @@ _write_file() {
                         local tkey="${tool_line%%=*}"
                         tkey="${tkey#"${tkey%%[![:space:]]*}"}"
                         tkey="${tkey%"${tkey##*[![:space:]]}"}"
-                        if [[ -n "$tkey" ]] && ! printf '%s' "$content" | grep -q "^[[:space:]]*${tkey}[[:space:]]*="; then
-                            content="$(printf '%s\n' "$content" | sed "/^\[tools\]/a ${tool_line}")"
+                        if [[ -n "$tkey" ]] && ! printf '%s' "$content" | awk -v k="$tkey" 'BEGIN{f=0} {line=$0; sub(/^[[:space:]]+/, "", line); if (index(line, k) == 1) { rest=substr(line, length(k)+1); if (rest ~ /^[[:space:]]*=/) { f=1; exit } }} END{exit !f}'; then
+                            content="$(LINE="$tool_line" awk '/^\[tools\]/{print; print ENVIRON["LINE"]; next} {print}' <<< "$content")"$'\n'
                         fi
                     done <<< "$tools_block"
                 else
@@ -90,6 +90,9 @@ _write_file() {
     elif [[ -f "$stow_src" ]] && printf '%s' "$content" | cmp -s - "$stow_src"; then
         log_info "Up to date: ${rel}"
     else
+        if [[ "${SHOW_DIFF:-false}" == true && -f "$stow_src" ]]; then
+            diff -u "$stow_src" <(printf '%s' "$content") >&2 || true
+        fi
         if [[ "$DRY_RUN" == true ]]; then
             log_action "Would write template: ${target}"
         else
@@ -184,9 +187,17 @@ _rollback_latest_backup() {
             continue
         fi
         local dest="$HOME/$rel"
-        mkdir -p "$(dirname "$dest")"
-        cp -a "$bak_file" "$dest"
-        log_success "Restored: ~/${rel}"
+        if [[ "$rel" == etc/* ]]; then
+            dest="/$rel"
+            _sudo mkdir -p "$(dirname "$dest")"
+            _sudo cp -a --remove-destination "$bak_file" "$dest"
+            log_success "Restored: ${dest}"
+        else
+            mkdir -p "$(dirname "$dest")"
+            [[ -L "$dest" ]] && rm -f "$dest"
+            cp -a "$bak_file" "$dest"
+            log_success "Restored: ~/${rel}"
+        fi
         restored_count=$((restored_count + 1))
     done < <(find "$chosen_bak" -type f -print0)
 
@@ -196,6 +207,23 @@ _rollback_latest_backup() {
     fi
     log_success "Rollback complete. Restored ${restored_count} file(s) from $(basename "$chosen_bak")."
     return 0
+}
+
+_run_tmpl_post_hook() {
+    local tmpl_target="$1" tmpl_flags="$2"
+    local post_hook=""
+    if [[ "$tmpl_flags" =~ post=\"([^\"]+)\" ]]; then
+        post_hook="${BASH_REMATCH[1]}"
+    elif [[ "$tmpl_flags" =~ post=(.+)$ ]]; then
+        post_hook="${BASH_REMATCH[1]}"
+    fi
+    if [[ -n "$post_hook" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            log_action "Would run template post hook: $post_hook"
+        else
+            _run_script "$post_hook" "Running template hook: $tmpl_target" || log_warn "Template hook failed for '$tmpl_target'."
+        fi
+    fi
 }
 
 deploy_package_templates() {
@@ -282,20 +310,7 @@ deploy_package_templates() {
             [[ "$tmpl_flags" == *"once"* ]] && write_flags="once"
             [[ "$tmpl_flags" == *"override"* ]] && write_flags="override"
             _write_file "$tmpl_target" "$content" "$write_flags"
-
-            local post_hook=""
-            if [[ "$tmpl_flags" =~ post=\"([^\"]+)\" ]]; then
-                post_hook="${BASH_REMATCH[1]}"
-            elif [[ "$tmpl_flags" =~ post=([^:]+) ]]; then
-                post_hook="${BASH_REMATCH[1]}"
-            fi
-            if [[ -n "$post_hook" ]]; then
-                if [[ "$DRY_RUN" == true ]]; then
-                    log_action "Would run template post hook: $post_hook"
-                else
-                    _run_script "$post_hook" "Running template hook: $tmpl_target" || log_warn "Template hook failed for '$tmpl_target'."
-                fi
-            fi
+            _run_tmpl_post_hook "$tmpl_target" "$tmpl_flags"
         fi
     done
 }
@@ -353,6 +368,7 @@ deploy_global_templates() {
             [[ "$tmpl_flags" == *"once"* ]] && write_flags="once"
             [[ "$tmpl_flags" == *"override"* ]] && write_flags="override"
             _write_file "$tmpl_target" "$content" "$write_flags"
+            _run_tmpl_post_hook "$tmpl_target" "$tmpl_flags"
         fi
     done
 }
@@ -363,7 +379,7 @@ _ensure_stow_ignore() {
     if [[ ! -f "$ignore_file" ]]; then
         mkdir -p "$DOTFILES_DIR"
         cat << 'EOF' > "$ignore_file"
-^\.git.*$
+^\.git(/.*)?$
 ^README.*$
 ^LICENSE.*$
 EOF
@@ -381,11 +397,11 @@ deploy_stow() {
     local file dest rel real_dest real_stow
     while IFS= read -r -d '' file; do
         rel="${file#"$DOTFILES_DIR/"}"
-        [[ "$rel" == ".git"* || "$rel" == ".stow-local-ignore" ]] && continue
+        [[ "$rel" == ".git" || "$rel" == ".git/"* || "$rel" == ".stow-local-ignore" ]] && continue
         dest="$HOME/$rel"
         if [[ -e "$dest" || -L "$dest" ]]; then
             # Merge dynamically added tools (e.g. from mise use -g) before backup and symlinking
-            if [[ "$rel" == ".config/mise/config.toml" && -f "$file" ]]; then
+            if [[ "$DRY_RUN" != true && "$rel" == ".config/mise/config.toml" && -f "$file" ]]; then
                 local target_file="$dest"
                 [[ -L "$dest" ]] && target_file="$(readlink -f "$dest" 2>/dev/null || true)"
                 if [[ -n "$target_file" && -f "$target_file" && "$target_file" != "$file" ]]; then
@@ -400,8 +416,11 @@ deploy_stow() {
                                     local tkey="${tool_line%%=*}"
                                     tkey="${tkey#"${tkey%%[![:space:]]*}"}"
                                     tkey="${tkey%"${tkey##*[![:space:]]}"}"
-                                    if [[ -n "$tkey" ]] && ! grep -q "^[[:space:]]*${tkey}[[:space:]]*=" "$file"; then
-                                        sed -i "/^\[tools\]/a ${tool_line}" "$file"
+                                    if [[ -n "$tkey" ]] && ! awk -v k="$tkey" 'BEGIN{f=0} {line=$0; sub(/^[[:space:]]+/, "", line); if (index(line, k) == 1) { rest=substr(line, length(k)+1); if (rest ~ /^[[:space:]]*=/) { f=1; exit } }} END{exit !f}' "$file"; then
+                                        local _mtmp
+                                        _mtmp="$(mktemp "${file}.XXXXXX")"
+                                        _TRACKED_TMP_FILES+=("$_mtmp")
+                                        LINE="$tool_line" awk '/^\[tools\]/{print; print ENVIRON["LINE"]; next} {print}' "$file" > "$_mtmp" && mv "$_mtmp" "$file"
                                     fi
                                 done <<< "$tools_block"
                             else
@@ -448,7 +467,7 @@ deploy_stow() {
 
         while IFS= read -r -d '' file; do
             local rel="${file#"$DOTFILES_DIR/"}"
-            [[ "$rel" == ".git"* || "$rel" == ".stow-local-ignore" ]] && continue
+            [[ "$rel" == ".git" || "$rel" == ".git/"* || "$rel" == ".stow-local-ignore" ]] && continue
             local skip=false pat
             for pat in "${ignore_patterns[@]}"; do
                 if [[ "$rel" =~ $pat ]]; then
@@ -459,11 +478,15 @@ deploy_stow() {
             [[ "$skip" == true ]] && continue
 
             dest="$HOME/$rel"
+            if [[ -d "$dest" && ! -L "$dest" ]]; then
+                log_warn "Skipping symlink for '${rel}': destination is an existing directory."
+                continue
+            fi
             if [[ "$DRY_RUN" == true ]]; then
                 log_action "Would link $file to $dest"
             else
                 mkdir -p "$(dirname "$dest")"
-                ln -sf "$file" "$dest"
+                ln -sfn "$file" "$dest"
             fi
         done < <(find "$DOTFILES_DIR" -type f -print0)
         log_success "Linked dotfiles directly."
@@ -532,7 +555,7 @@ configure_git() {
         cur_val="$(git config --global "$key" 2>/dev/null || true)"
         if [[ "$val" != "$cur_val" ]]; then
             _git_set "$key" "$val"
-            [[ "$DRY_RUN" != true ]] && log_success "Set git ${key}: ${val}"
+            if [[ "$DRY_RUN" != true ]]; then log_success "Set git ${key}: ${val}"; fi
         else
             log_info "Git ${key} already set: ${val}"
         fi
@@ -546,7 +569,7 @@ configure_git() {
     if [[ -n "${GIT_SIGNING_KEY:-}" ]]; then
         _git_set "user.signingKey" "$GIT_SIGNING_KEY"
         _git_set "commit.gpgSign" "true"
-        [[ "$DRY_RUN" != true ]] && log_info "Git commit signing enabled: ${GIT_SIGNING_KEY}"
+        if [[ "$DRY_RUN" != true ]]; then log_info "Git commit signing enabled: ${GIT_SIGNING_KEY}"; fi
     fi
 }
 

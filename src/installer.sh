@@ -110,7 +110,11 @@ _run_script() {
         if [[ "$NON_INTERACTIVE" != true ]]; then
             _ui_bell
             local _confirm=""
-            read -r -p "Run this installation script? [y/N] " _confirm < /dev/tty || _confirm="n"
+            if [[ -c /dev/tty ]]; then
+                read -r -p "Run this installation script? [y/N] " _confirm < /dev/tty || _confirm="n"
+            else
+                read -r -p "Run this installation script? [y/N] " _confirm || _confirm="n"
+            fi
             if [[ "$_confirm" != [yY]* ]]; then
                 log_warn "Skipped $label script."
                 return 0
@@ -171,6 +175,10 @@ _upgrade_system() {
             _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "Updating package index (${_PM})" _sudo zypper ref || true
             _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "Upgrading packages (${_PM})" _sudo zypper dup -y
             ;;
+        brew)
+            _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "Updating package index (${_PM})" brew update || true
+            _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "Upgrading packages (${_PM})" brew upgrade
+            ;;
     esac
 }
 
@@ -195,6 +203,11 @@ _find_pkg_manifest() {
         done
     fi
 
+    if [[ "$target" == */* && -f "$pdir/${target}.conf" ]]; then
+        REPLY="$pdir/${target}.conf"
+        printf '%s' "$REPLY"
+        return 0
+    fi
     for cand in "$pdir"/*/"${target}.conf"; do
         if [[ -f "$cand" ]]; then
             REPLY="$cand"
@@ -246,9 +259,11 @@ _resolve_missing_dependency() {
         log_info "Installing missing prerequisite '${dep}' for '${parent_pkg}'..."
         _CONF_PKG_DECLINED["$dep"]=0
         _CONF_PKG_DISABLED["$dep"]=0
+        _DEP_RESOLVE_STACK["$parent_pkg"]=1
         _DEP_RESOLVE_STACK["$dep"]=1
         _install_single_package "$dep_conf" "$dep"
         _DEP_RESOLVE_STACK["$dep"]=0
+        _DEP_RESOLVE_STACK["$parent_pkg"]=0
         if _check_bins_scoped "$dep" "any"; then
             return 0
         else
@@ -260,6 +275,21 @@ _resolve_missing_dependency() {
         log_warn "Skipping '${parent_pkg}' because prerequisite '${dep}' was declined."
         _CONF_PKG_DECLINED["$parent_pkg"]=1
         return 1
+    fi
+}
+
+_get_pkg_key() {
+    local pkg_id="$1" cpkg="$2" target_key="$3" key="$4"
+    REPLY=""
+    if [[ "${_CONF_PKG_DELETED["${pkg_id}:${key}"]:-0}" -eq 1 \
+       || "${_CONF_PKG_DELETED["${cpkg}:${key}"]:-0}" -eq 1 \
+       || "${_CONF_PKG_DELETED["${target_key}:${key}"]:-0}" -eq 1 ]]; then
+        return 0
+    fi
+    if [[ "${_CONF_PKG_OVERRIDDEN["$pkg_id"]:-0}" -eq 1 || "${_CONF_PKG_OVERRIDDEN["$cpkg"]:-0}" -eq 1 ]]; then
+        REPLY="${_CONF_PKG_KEYS["${pkg_id}:${key}"]:-${_CONF_PKG_KEYS["${cpkg}:${key}"]:-}}"
+    else
+        REPLY="${_CONF_PKG_KEYS["${pkg_id}:${key}"]:-${_CONF_PKG_KEYS["${cpkg}:${key}"]:-${_CONF_PKG_KEYS["${target_key}:${key}"]:-}}}"
     fi
 }
 
@@ -279,18 +309,21 @@ _install_single_package() {
     [[ "$pm_key" == "apt-get" ]] && pm_key="apt"
     local group="${conf_file%/*}"; group="${group##*/}"
     local target_key="${group}/${pkg_id}"
-    local pm_cmd="${_CONF_PKG_KEYS["${target_key}:${pm_key}.cmd"]:-${_CONF_PKG_KEYS["${pkg_id}:${pm_key}.cmd"]:-${_CONF_PKG_KEYS["${cpkg}:${pm_key}.cmd"]:-}}}"
-    [[ -z "$pm_cmd" ]] && pm_cmd="$(_get_opt "${pm_key}.cmd" "$rest")"
-    local scmd="${pm_cmd:-${_CONF_PKG_KEYS["${target_key}:cmd"]:-${_CONF_PKG_KEYS["${pkg_id}:cmd"]:-${_CONF_PKG_KEYS["${cpkg}:cmd"]:-}}}}"
-    [[ -z "$scmd" ]] && scmd="${pm_cmd:-$(_get_opt cmd "$rest")}"
-    local mise_spec="$(_get_opt mise "$rest")"
-    local uv_spec="$(_get_opt uv "$rest")"
-    local cargo_spec="$(_get_opt cargo "$rest")"
-    local go_spec="$(_get_opt go "$rest")"
-    local bun_spec="$(_get_opt bun "$rest")"
-    local npm_spec="$(_get_opt npm "$rest")"
-    local flatpak_spec="$(_get_opt flatpak "$rest")"
-    local brew_spec="$(_get_opt brew "$rest")"
+    _get_pkg_key "$pkg_id" "$cpkg" "$target_key" "${pm_key}.cmd"; local pm_cmd="$REPLY"
+    if [[ -z "$pm_cmd" ]]; then _get_opt "${pm_key}.cmd" "$rest" >/dev/null || true; pm_cmd="$OPT_REPLY"; fi
+    local scmd="$pm_cmd"
+    if [[ -z "$scmd" ]]; then
+        _get_pkg_key "$pkg_id" "$cpkg" "$target_key" "cmd"; scmd="$REPLY"
+    fi
+    if [[ -z "$scmd" ]]; then _get_opt cmd "$rest" >/dev/null || true; scmd="$OPT_REPLY"; fi
+    _get_opt mise "$rest" >/dev/null || true; local mise_spec="$OPT_REPLY"
+    _get_opt uv "$rest" >/dev/null || true; local uv_spec="$OPT_REPLY"
+    _get_opt cargo "$rest" >/dev/null || true; local cargo_spec="$OPT_REPLY"
+    _get_opt go "$rest" >/dev/null || true; local go_spec="$OPT_REPLY"
+    _get_opt bun "$rest" >/dev/null || true; local bun_spec="$OPT_REPLY"
+    _get_opt npm "$rest" >/dev/null || true; local npm_spec="$OPT_REPLY"
+    _get_opt flatpak "$rest" >/dev/null || true; local flatpak_spec="$OPT_REPLY"
+    _get_opt brew "$rest" >/dev/null || true; local brew_spec="$OPT_REPLY"
 
     local provider="script"
     if [[ -z "$scmd" ]]; then
@@ -329,7 +362,8 @@ _install_single_package() {
     case "$scope" in
         system|native)
             if [[ -z "$pm_cmd" ]]; then
-                local pm_pkg="$(_get_opt "$pm_key" "$rest")"
+                _get_opt "$pm_key" "$rest" >/dev/null || true
+                local pm_pkg="$OPT_REPLY"
                 if [[ -n "$pm_pkg" || -z "$scmd" ]]; then
                     resolved="$(_resolve_pkg "$pkg_id" "$rest" "$_PM")"
                     if [[ "$resolved" != "none" && "$resolved" != ":none" && "$resolved" != "skip" && "$resolved" != "!"* ]]; then
@@ -341,38 +375,34 @@ _install_single_package() {
     esac
 
     # Check needs dependency prerequisites with forgiving interactive fallback
-    local needs_spec="$(_get_opt needs "$rest")"
+    _get_opt needs "$rest" >/dev/null || true
+    local needs_spec="$OPT_REPLY"
     if [[ -n "$needs_spec" ]]; then
+        local -a _needs_arr=()
         local need_item
-        local saved_ifs="$IFS"
-        IFS=','
-        for need_item in $needs_spec; do
+        IFS=',' read -ra _needs_arr <<< "$needs_spec"
+        for need_item in "${_needs_arr[@]}"; do
             need_item="${need_item#"${need_item%%[![:space:]]*}"}"
             need_item="${need_item%"${need_item##*[![:space:]]}"}"
             [[ -z "$need_item" ]] && continue
             if ! _resolve_missing_dependency "$pkg_id" "$need_item"; then
-                IFS="$saved_ifs"
                 return 0
             fi
         done
-        IFS="$saved_ifs"
     fi
 
     # 1. Install package if binary is not present in declared scope
     if ! _check_bins_scoped "$bin" "$scope"; then
         # Run prep hook if present
-        local prep_cmd="${_CONF_PKG_KEYS["${target_key}:${pm_key}.prep"]:-${_CONF_PKG_KEYS["${pkg_id}:${pm_key}.prep"]:-${_CONF_PKG_KEYS["${cpkg}:${pm_key}.prep"]:-${_CONF_PKG_KEYS["${target_key}:prep"]:-${_CONF_PKG_KEYS["${pkg_id}:prep"]:-${_CONF_PKG_KEYS["${cpkg}:prep"]:-}}}}}}"
-        [[ -z "$prep_cmd" ]] && prep_cmd="$(_get_opt "${pm_key}.prep" "$rest")"
-        [[ -z "$prep_cmd" ]] && prep_cmd="$(_get_opt prep "$rest")"
+        _get_pkg_key "$pkg_id" "$cpkg" "$target_key" "${pm_key}.prep"; local prep_cmd="$REPLY"
+        [[ -z "$prep_cmd" ]] && { _get_pkg_key "$pkg_id" "$cpkg" "$target_key" "prep"; prep_cmd="$REPLY"; }
+        if [[ -z "$prep_cmd" ]]; then _get_opt "${pm_key}.prep" "$rest" >/dev/null || true; prep_cmd="$OPT_REPLY"; fi
+        if [[ -z "$prep_cmd" ]]; then _get_opt prep "$rest" >/dev/null || true; prep_cmd="$OPT_REPLY"; fi
         if [[ -n "$prep_cmd" ]]; then
             if [[ "$DRY_RUN" == true ]]; then
                 [[ "$VERBOSE" == true ]] && log_action "    prep: $prep_cmd"
             else
-                if [[ "$VERBOSE" == true ]]; then
-                    SPINNER_INDENT="      " _run_script "$prep_cmd" "prep: $prep_cmd" || log_warn "Prep hook failed for '$pkg_id'."
-                else
-                    bash -c "$prep_cmd" >/dev/null 2>&1 || log_warn "Prep hook failed for '$pkg_id'."
-                fi
+                SPINNER_INDENT="      " _run_script "$prep_cmd" "prep: $prep_cmd" || log_warn "Prep hook failed for '$pkg_id'."
             fi
         fi
 
@@ -385,6 +415,7 @@ _install_single_package() {
                 pacman)      install_cmd=(_sudo pacman -Sy --noconfirm) ;;
                 zypper)      install_cmd=(_sudo zypper install -y) ;;
                 apk)         install_cmd=(_sudo apk add --no-cache) ;;
+                brew)        install_cmd=(brew install) ;;
             esac
             if [[ "$DRY_RUN" == true ]]; then
                 log_success "$pkg_id (${_PM})"
@@ -405,8 +436,10 @@ _install_single_package() {
         if [[ "$install_success" == false && -n "$scmd" ]]; then
             if [[ "$DRY_RUN" == true ]]; then
                 log_success "$pkg_id (${provider})"
+                install_success=true
             else
-                local pkg_timeout="${_CONF_PKG_KEYS["${pkg_id}:timeout"]:-${_CONF_PKG_KEYS["${target_key}:timeout"]:-${_CONF_PKG_KEYS["${cpkg}:timeout"]:-$(_get_opt timeout "$rest")}}}"
+                _get_pkg_key "$pkg_id" "$cpkg" "$target_key" "timeout"; local pkg_timeout="$REPLY"
+                if [[ -z "$pkg_timeout" ]]; then _get_opt timeout "$rest" >/dev/null || true; pkg_timeout="$OPT_REPLY"; fi
                 if SPINNER_INDENT="  " _run_script "$scmd" "${pkg_id} (${provider})" "${pkg_timeout:-$INSTALL_TIMEOUT}"; then
                     install_success=true
                 else
@@ -415,9 +448,10 @@ _install_single_package() {
             fi
         fi
 
-        local post_cmd="${_CONF_PKG_KEYS["${target_key}:${pm_key}.post"]:-${_CONF_PKG_KEYS["${pkg_id}:${pm_key}.post"]:-${_CONF_PKG_KEYS["${cpkg}:${pm_key}.post"]:-${_CONF_PKG_KEYS["${target_key}:post"]:-${_CONF_PKG_KEYS["${pkg_id}:post"]:-${_CONF_PKG_KEYS["${cpkg}:post"]:-}}}}}}"
-        [[ -z "$post_cmd" ]] && post_cmd="$(_get_opt "${pm_key}.post" "$rest")"
-        [[ -z "$post_cmd" ]] && post_cmd="$(_get_opt post "$rest")"
+        _get_pkg_key "$pkg_id" "$cpkg" "$target_key" "${pm_key}.post"; local post_cmd="$REPLY"
+        [[ -z "$post_cmd" ]] && { _get_pkg_key "$pkg_id" "$cpkg" "$target_key" "post"; post_cmd="$REPLY"; }
+        if [[ -z "$post_cmd" ]]; then _get_opt "${pm_key}.post" "$rest" >/dev/null || true; post_cmd="$OPT_REPLY"; fi
+        if [[ -z "$post_cmd" ]]; then _get_opt post "$rest" >/dev/null || true; post_cmd="$OPT_REPLY"; fi
 
         local proceed_post=true
         if [[ "$install_success" == false ]]; then
@@ -452,11 +486,7 @@ _install_single_package() {
                 if [[ "$DRY_RUN" == true ]]; then
                     [[ "$VERBOSE" == true ]] && log_action "    post: $post_cmd"
                 else
-                    if [[ "$VERBOSE" == true ]]; then
-                        SPINNER_INDENT="      " _run_script "$post_cmd" "post: $post_cmd" || log_warn "Post hook failed for '$pkg_id'."
-                    else
-                        bash -c "$post_cmd" >/dev/null 2>&1 || log_warn "Post hook failed for '$pkg_id'."
-                    fi
+                    SPINNER_INDENT="      " _run_script "$post_cmd" "post: $post_cmd" || log_warn "Post hook failed for '$pkg_id'."
                 fi
             fi
 
@@ -484,6 +514,108 @@ _install_single_package() {
         log_success "$pkg_id"
         # Deploy templates and configs for this package
         LOG_INDENT="      " SPINNER_INDENT="      " deploy_package_templates "$conf_file"
+    fi
+}
+
+_eval_pkg_menu_state() {
+    local pkg="$1" pkg_id="$2" bin="$3" scope="$4" rest="$5"
+    local -n _out_lock="$6" _out_state="$7"
+
+    _get_opt needs "$rest" >/dev/null || true
+    local needs_spec="$OPT_REPLY"
+    local needs_missing=""
+    if [[ -n "$needs_spec" ]]; then
+        local -a _needs_arr=()
+        local need_item
+        IFS=',' read -ra _needs_arr <<< "$needs_spec"
+        for need_item in "${_needs_arr[@]}"; do
+            need_item="${need_item#"${need_item%%[![:space:]]*}"}"
+            need_item="${need_item%"${need_item##*[![:space:]]}"}"
+            [[ -z "$need_item" ]] && continue
+            if [[ "${_CONF_PKG_DISABLED["$need_item"]:-0}" -eq 1 || "${_CONF_PKG_DECLINED["$need_item"]:-0}" -eq 1 ]]; then
+                needs_missing="$need_item"
+                break
+            elif ! _check_bins_scoped "$need_item" "any"; then
+                local has_active_manifest=false
+                if _find_pkg_manifest "$need_item" >/dev/null 2>&1 && [[ -n "${REPLY:-}" && -f "$REPLY" ]]; then
+                    if _package_is_active "$REPLY" 2>/dev/null; then
+                        has_active_manifest=true
+                    fi
+                fi
+                if [[ "$has_active_manifest" == false ]]; then
+                    needs_missing="$need_item"
+                    break
+                fi
+            fi
+        done
+    fi
+
+    _get_opt disabled "$rest" >/dev/null || true
+    local is_disabled_opt="$OPT_REPLY"
+    if [[ "${_CONF_PKG_DISABLED["$pkg"]:-0}" -eq 1 || "${_CONF_PKG_DISABLED["$pkg_id"]:-0}" -eq 1 ]]; then
+        _out_lock="disabled:config"
+        _out_state=0
+    elif [[ "$is_disabled_opt" == true ]]; then
+        _out_lock="disabled"
+        _out_state=0
+    elif ! _eval_cond "" "$rest"; then
+        local cond_reason
+        cond_reason="$(_get_failed_cond_reason "" "$rest")"
+        _out_lock="unsupported:${cond_reason:-unmet}"
+        _out_state=0
+    elif [[ -n "$needs_missing" ]]; then
+        if _find_pkg_manifest "$needs_missing" >/dev/null 2>&1; then
+            _out_lock="alt:needs ${needs_missing}"
+            _out_state=0
+        else
+            _out_lock="disabled:missing ${needs_missing}"
+            _out_state=0
+        fi
+    elif _check_bins_scoped "$bin" "$scope"; then
+        _out_lock="installed:${REPLY_PATH:-$REPLY}"
+        _out_state=1
+    else
+        _get_opt alt "$rest" >/dev/null || true; local alt_target="$OPT_REPLY"
+        local alt_installed=false
+        if [[ -n "$alt_target" ]] && _check_bins_scoped "$alt_target" "$scope"; then
+            alt_installed=true
+        fi
+        _get_opt optional "$rest" >/dev/null || true; local is_opt="$OPT_REPLY"
+        _get_opt recommended "$rest" >/dev/null || true; local is_rec="$OPT_REPLY"
+
+        local is_opt_explicit=0
+        if [[ ${#OPTIONAL_PACKAGES[@]} -gt 0 ]]; then
+            local op
+            for op in "${OPTIONAL_PACKAGES[@]}"; do
+                [[ "$op" == "$pkg" || "$op" == "$pkg_id" ]] && is_opt_explicit=1 && break
+            done
+        fi
+
+        if [[ "$is_opt_explicit" -eq 1 ]]; then
+            _out_lock="config"
+            _out_state=1
+        elif [[ "$is_opt" != true && -z "$alt_target" ]]; then
+            _out_lock="required"
+            _out_state=1
+        elif [[ -n "$alt_target" ]]; then
+            if [[ "$alt_installed" == true ]]; then
+                _out_lock="alt:${alt_target} installed"
+                _out_state=0
+            else
+                _out_lock="alt:${alt_target}"
+                _out_state=1
+            fi
+        elif [[ "$is_rec" == true ]]; then
+            _out_lock="recommended"
+            _out_state=1
+        else
+            _out_lock="optional"
+            if [[ ${#OPTIONAL_PACKAGES[@]} -gt 0 ]]; then
+                _out_state=0
+            else
+                _out_state=1
+            fi
+        fi
     fi
 }
 
@@ -564,104 +696,10 @@ install_packages() {
             pkg_labels+=("$pkg_id")
             pkg_descs+=("$desc")
 
-            local needs_spec="$(_get_opt needs "$rest")"
-            local needs_missing=""
-            if [[ -n "$needs_spec" ]]; then
-                local need_item
-                local saved_ifs="$IFS"
-                IFS=','
-                for need_item in $needs_spec; do
-                    need_item="${need_item#"${need_item%%[![:space:]]*}"}"
-                    need_item="${need_item%"${need_item##*[![:space:]]}"}"
-                    [[ -z "$need_item" ]] && continue
-                    if [[ "${_CONF_PKG_DISABLED["$need_item"]:-0}" -eq 1 || "${_CONF_PKG_DECLINED["$need_item"]:-0}" -eq 1 ]]; then
-                        needs_missing="$need_item"
-                        break
-                    elif ! _check_bins_scoped "$need_item" "any"; then
-                        local has_active_manifest=false
-                        local cand_file
-                        for cand_file in "$PACKAGES_DIR"/*/"${need_item}.conf"; do
-                            if [[ -f "$cand_file" ]]; then
-                                if _package_is_active "$cand_file" 2>/dev/null; then
-                                    has_active_manifest=true
-                                fi
-                                break
-                            fi
-                        done
-                        if [[ "$has_active_manifest" == false ]]; then
-                            needs_missing="$need_item"
-                            break
-                        fi
-                    fi
-                done
-                IFS="$saved_ifs"
-            fi
-
-            if [[ "${_CONF_PKG_DISABLED["$pkg"]:-0}" -eq 1 ]]; then
-                pkg_locks+=("disabled:config")
-                pkg_states+=(0)
-            elif [[ "$(_get_opt disabled "$rest")" == true ]]; then
-                pkg_locks+=("disabled")
-                pkg_states+=(0)
-            elif ! _eval_cond "" "$rest"; then
-                local cond_reason
-                cond_reason="$(_get_failed_cond_reason "" "$rest")"
-                pkg_locks+=("unsupported:${cond_reason:-unmet}")
-                pkg_states+=(0)
-            elif [[ -n "$needs_missing" ]]; then
-                if _find_pkg_manifest "$needs_missing" >/dev/null 2>&1; then
-                    pkg_locks+=("alt:needs ${needs_missing}")
-                    pkg_states+=(0)
-                else
-                    pkg_locks+=("disabled:missing ${needs_missing}")
-                    pkg_states+=(0)
-                fi
-            elif _check_bins_scoped "$bin" "$scope"; then
-                pkg_locks+=("installed:${REPLY_PATH:-$REPLY}")
-                pkg_states+=(1)
-            else
-                local alt_target="$(_get_opt alt "$rest")"
-                local alt_installed=false
-                if [[ -n "$alt_target" ]] && _check_bins_scoped "$alt_target" "$scope"; then
-                    alt_installed=true
-                fi
-                local is_opt="$(_get_opt optional "$rest")"
-                local is_rec="$(_get_opt recommended "$rest")"
-
-                local is_opt_explicit=0
-                if [[ ${#OPTIONAL_PACKAGES[@]} -gt 0 ]]; then
-                    local op
-                    for op in "${OPTIONAL_PACKAGES[@]}"; do
-                        [[ "$op" == "$pkg" || "$op" == "$pkg_id" ]] && is_opt_explicit=1 && break
-                    done
-                fi
-
-                if [[ "$is_opt_explicit" -eq 1 ]]; then
-                    pkg_locks+=("config")
-                    pkg_states+=(1)
-                elif [[ "$is_opt" != true && -z "$alt_target" ]]; then
-                    pkg_locks+=("required")
-                    pkg_states+=(1)
-                elif [[ -n "$alt_target" ]]; then
-                    if [[ "$alt_installed" == true ]]; then
-                        pkg_locks+=("alt:${alt_target} installed")
-                        pkg_states+=(0)
-                    else
-                        pkg_locks+=("alt:${alt_target}")
-                        pkg_states+=(1)
-                    fi
-                elif [[ "$is_rec" == true ]]; then
-                    pkg_locks+=("recommended")
-                    pkg_states+=(1)
-                else
-                    pkg_locks+=("optional")
-                    if [[ ${#OPTIONAL_PACKAGES[@]} -gt 0 ]]; then
-                        pkg_states+=(0)
-                    else
-                        pkg_states+=(1)
-                    fi
-                fi
-            fi
+            local _ev_lock="" _ev_state=0
+            _eval_pkg_menu_state "$pkg" "$pkg_id" "$bin" "$scope" "$rest" _ev_lock _ev_state
+            pkg_locks+=("$_ev_lock")
+            pkg_states+=("$_ev_state")
         done < <(_get_group_packages "$current_group")
 
         if [[ ${#pkg_ids[@]} -gt 0 ]]; then
@@ -718,12 +756,14 @@ install_packages() {
         fi
 
         local c_pkg_ids=() c_pkg_labels=() c_pkg_descs=() c_pkg_states=() c_pkg_locks=()
+        local -A c_pkg_confs=()
         local c_pkg
         for c_pkg in "${custom_candidates[@]}"; do
             [[ -z "$c_pkg" ]] && continue
             local cconf=""
             cconf="$(_find_pkg_manifest "$c_pkg")" || continue
             [[ ! -f "$cconf" ]] && continue
+            c_pkg_confs["$c_pkg"]="$cconf"
 
             _parse_manifest_file "$cconf" "$c_pkg"
             local pkg_id="$pkg_name"
@@ -736,16 +776,10 @@ install_packages() {
             c_pkg_labels+=("$pkg_id")
             c_pkg_descs+=("$desc")
 
-            if [[ "${_CONF_PKG_DISABLED["$c_pkg"]:-0}" -eq 1 || "${_CONF_PKG_DISABLED["$pkg_id"]:-0}" -eq 1 ]]; then
-                c_pkg_locks+=("disabled:config")
-                c_pkg_states+=(0)
-            elif _check_bins_scoped "$bin" "$scope"; then
-                c_pkg_locks+=("installed")
-                c_pkg_states+=(0)
-            else
-                c_pkg_locks+=("optional")
-                c_pkg_states+=(1)
-            fi
+            local _ev_lock="" _ev_state=0
+            _eval_pkg_menu_state "$c_pkg" "$pkg_id" "$bin" "$scope" "$rest" _ev_lock _ev_state
+            c_pkg_locks+=("$_ev_lock")
+            c_pkg_states+=("$_ev_state")
         done
 
         if [[ ${#c_pkg_ids[@]} -gt 0 ]]; then
@@ -757,9 +791,8 @@ install_packages() {
             local c_item
             for c_item in "${chosen_custom[@]}"; do
                 [[ -z "$c_item" ]] && continue
-                local conf_file=""
-                conf_file="$(_find_pkg_manifest "$c_item")" || continue
-                [[ ! -f "$conf_file" ]] && continue
+                local conf_file="${c_pkg_confs["$c_item"]:-}"
+                [[ -z "$conf_file" || ! -f "$conf_file" ]] && continue
 
                 _install_single_package "$conf_file" "$c_item"
             done

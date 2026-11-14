@@ -23,6 +23,8 @@ ${BOLD}OPTIONS${RESET}
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --packages-dir <dir>       Path to custom package manifests directory
     ${CLR_PRIMARY}${SYM_BULLET}${RESET} -y, --non-interactive          Run in automated non-interactive mode
     ${CLR_PRIMARY}${SYM_BULLET}${RESET} -v, --verbose                   Show verbose command output
+    ${CLR_PRIMARY}${SYM_BULLET}${RESET} -n, --dry-run                   Preview changes without modifying the system
+    ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --diff                      Show unified diff before overwriting templates
     ${CLR_PRIMARY}${SYM_BULLET}${RESET} -f, --force, --reset            Overwrite existing files and bypass locks
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --env <environment>         Override detected environment (wsl, vps, desktop)
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --skip-upgrade              Skip system package manager update and upgrade
@@ -30,7 +32,7 @@ ${BOLD}OPTIONS${RESET}
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --verify-scripts            Prompt before running installation scripts
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --list                      List available packages by group
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --fmt, --format             Format configuration and manifest files
-    ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --lint                      Validate manifest and configuration syntax
+    ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --lint [--online]           Validate manifest syntax (and probe URLs with --online)
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --clean-symlinks            Remove broken dotfile symlinks in home directory
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --rollback [snapshot]       Roll back snapshot from ~/.dotfiles.bak
     ${CLR_PRIMARY}${SYM_BULLET}${RESET}     --export-diagnostics        Export diagnostic snapshot to JSON file
@@ -103,48 +105,72 @@ _list_all() {
 # Script argument parser
 # ---------------------------------------------------------------------------
 _parse_args() {
+    local action="" action_arg="" doctor_fix=false fmt_check_only=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -c|--config)                          CONFIG_FILE="$2"; shift 2 ;;
+            -c|--config)
+                [[ $# -lt 2 ]] && { log_error "Option '$1' requires a file argument."; exit 1; }
+                CONFIG_FILE="$2"; shift 2 ;;
             --config=*)                           CONFIG_FILE="${1#*=}"; shift ;;
-            --packages-dir)                       CUSTOM_PACKAGES_DIR="$2"; shift 2 ;;
+            --packages-dir)
+                [[ $# -lt 2 ]] && { log_error "Option '$1' requires a directory argument."; exit 1; }
+                CUSTOM_PACKAGES_DIR="$2"; shift 2 ;;
             --packages-dir=*)                     CUSTOM_PACKAGES_DIR="${1#*=}"; shift ;;
             --skip-upgrade)                       SKIP_UPGRADE=true; shift ;;
+            -n|--dry-run)                         DRY_RUN=true; shift ;;
+            --diff)                               SHOW_DIFF=true; shift ;;
+            --online)                             LINT_ONLINE=true; shift ;;
             -v|--verbose)                         VERBOSE=true; shift ;;
             -f|--force|--reset)                   FORCE=true; shift ;;
             --verify-scripts)                     VERIFY_SCRIPTS=true; shift ;;
             --env=*|--environment=*)             ENV="${1#*=}"; shift ;;
-            --env|--environment)                 ENV="$2"; shift 2 ;;
+            --env|--environment)
+                [[ $# -lt 2 ]] && { log_error "Option '$1' requires an environment name."; exit 1; }
+                ENV="$2"; shift 2 ;;
             --offline)                            OFFLINE=true; shift ;;
             -y|--non-interactive)                 NON_INTERACTIVE=true; shift ;;
-            --list|--list-groups|--list-packages) _list_all ;;
-            --lint)                               _lint_manifest ;;
-            --fmt|--format)                       _format_manifest ;;
-            --clean-symlinks)                     _clean_broken_symlinks ;;
-            --rollback=*)                         _rollback_latest_backup "${1#*=}"; exit $? ;;
-            --rollback)                           
+            --list|--list-groups|--list-packages) action="list"; shift ;;
+            --lint)                               action="lint"; shift ;;
+            --fmt|--format)                       action="fmt"; shift ;;
+            --check-only)                         fmt_check_only=true; shift ;;
+            --fix)                                doctor_fix=true; shift ;;
+            --clean-symlinks)                     action="clean-symlinks"; shift ;;
+            --rollback=*)                         action="rollback"; action_arg="${1#*=}"; shift ;;
+            --rollback)
+                action="rollback"
                 if [[ -n "${2:-}" && "${2:-}" != -* ]]; then
-                    _rollback_latest_backup "$2"; exit $?
+                    action_arg="$2"; shift 2
                 else
-                    _rollback_latest_backup ""; exit $?
+                    action_arg=""; shift
                 fi
                 ;;
-            --export-diagnostics)                 _export_diagnostics "${2:-dotfiles-diagnostics.json}"; exit $? ;;
-            --export-diagnostics=*)               _export_diagnostics "${1#*=}"; exit $? ;;
-            --doctor|--check)                     
-                if [[ "${2:-}" == "--fix" || "${2:-}" == "-f" ]]; then
-                    _doctor_check "--fix"
+            --export-diagnostics=*)               action="export-diagnostics"; action_arg="${1#*=}"; shift ;;
+            --export-diagnostics)
+                action="export-diagnostics"
+                if [[ -n "${2:-}" && "${2:-}" != -* ]]; then
+                    action_arg="$2"; shift 2
                 else
-                    _doctor_check
+                    action_arg="dotfiles-diagnostics.json"; shift
                 fi
                 ;;
+            --doctor|--check)                     action="doctor"; shift ;;
             -V|--version)                         _show_version ;;
-            -h|--help) _show_help ;;
+            -h|--help)                            _show_help ;;
             --) shift; break ;;
             -*) log_error "Unknown option '$1'. Run './rigrc.sh --help' for usage."; exit 1 ;;
             *)  break ;;
         esac
     done
+
+    case "$action" in
+        list)               _list_all ;;
+        lint)               _lint_manifest ;;
+        fmt)                [[ "$fmt_check_only" == true ]] && { _format_manifest "" "--check-only"; exit $?; } || _format_manifest ;;
+        clean-symlinks)     _clean_broken_symlinks ;;
+        rollback)           _rollback_latest_backup "$action_arg"; exit $? ;;
+        export-diagnostics) _export_diagnostics "$action_arg"; exit $? ;;
+        doctor)             [[ "$doctor_fix" == true ]] && _doctor_check "--fix" || _doctor_check ;;
+    esac
 }
 
 # =============================================================================
@@ -154,6 +180,7 @@ _parse_args() {
 _main() {
     local start_time=$SECONDS
     _parse_args "$@"
+    _init_sys_info
 
     local distro; distro="$(_get_distro_name)"
     local arch; arch="$(_get_arch)"
@@ -187,11 +214,11 @@ _main() {
 
     # ── Phase 3: Identity ──
     _ui_phase "Identity"
-    _PM="$(_detect_pm)"
+    _PM="$pm"
     _acquire_sudo "$_PM"
 
-    GIT_USER_NAME="${_CONF_PKG_KEYS["core/git:git_user_name"]:-${_CONF_PKG_KEYS["git:git_user_name"]:-${_CONF_PKG_KEYS["global:git_user_name"]:-${_CONF_PKG_KEYS["core/git:GIT_USER_NAME"]:-${_CONF_PKG_KEYS["git:GIT_USER_NAME"]:-${_CONF_PKG_KEYS["global:GIT_USER_NAME"]:-${GIT_USER_NAME:-}}}}}}}"
-    GIT_EMAIL="${_CONF_PKG_KEYS["core/git:git_email"]:-${_CONF_PKG_KEYS["git:git_email"]:-${_CONF_PKG_KEYS["global:git_email"]:-${_CONF_PKG_KEYS["core/git:GIT_EMAIL"]:-${_CONF_PKG_KEYS["git:GIT_EMAIL"]:-${_CONF_PKG_KEYS["global:GIT_EMAIL"]:-${GIT_EMAIL:-}}}}}}}"
+    GIT_USER_NAME="${_CONF_PKG_KEYS["git:git_user_name"]:-${_CONF_PKG_KEYS["global:git_user_name"]:-${_CONF_PKG_KEYS["core/git:git_user_name"]:-${_CONF_PKG_KEYS["git:GIT_USER_NAME"]:-${_CONF_PKG_KEYS["global:GIT_USER_NAME"]:-${_CONF_PKG_KEYS["core/git:GIT_USER_NAME"]:-${GIT_USER_NAME:-}}}}}}}"
+    GIT_EMAIL="${_CONF_PKG_KEYS["git:git_email"]:-${_CONF_PKG_KEYS["global:git_email"]:-${_CONF_PKG_KEYS["core/git:git_email"]:-${_CONF_PKG_KEYS["git:GIT_EMAIL"]:-${_CONF_PKG_KEYS["global:GIT_EMAIL"]:-${_CONF_PKG_KEYS["core/git:GIT_EMAIL"]:-${GIT_EMAIL:-}}}}}}}"
 
     local FINAL_NAME=""
     local CUR_NAME
@@ -267,7 +294,7 @@ _main() {
     done
 
     # Deploy and integrate shell configuration
-    if [[ -d "$PACKAGES_DIR" ]]; then
+    if [[ "$DRY_RUN" != true && -d "$PACKAGES_DIR" ]]; then
         local _bashrc_snippets
         _bashrc_snippets="$(_collect_bashrc_snippets "$PACKAGES_DIR")"
         if [[ -n "$_bashrc_snippets" && -f "$DOTFILES_DIR/.bashrc" ]]; then
@@ -278,10 +305,10 @@ _main() {
             local tmp_rc
             tmp_rc="$(mktemp "${target_rc}.XXXXXX")"
             _TRACKED_TMP_FILES+=("$tmp_rc")
-            awk -v block="$new_block" '
+            BLOCK="$new_block" awk '
                 /# ── Tool integrations start ──/ || /# ── Tool integrations/ {
                     if (!replaced) {
-                        print block
+                        print ENVIRON["BLOCK"]
                         replaced = 1
                     }
                     in_block = 1
@@ -295,7 +322,7 @@ _main() {
                 END {
                     if (!replaced) {
                         print ""
-                        print block
+                        print ENVIRON["BLOCK"]
                     }
                 }
             ' "$target_rc" > "$tmp_rc"

@@ -78,7 +78,7 @@ _get_distro_name() {
         if [[ -f /etc/os-release ]]; then
             local name=""
             # shellcheck disable=SC1091
-            name="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-$NAME}")"
+            name="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-${NAME:-}}")"
             if [[ -n "$name" ]]; then
                 _SYS_DISTRO_CACHE="$name"
                 printf '%s' "$_SYS_DISTRO_CACHE"
@@ -92,12 +92,13 @@ _get_distro_name() {
 
 # Aggregate detected environment conditions.
 _get_detected_conds() {
+    local env_val
     if _is_wsl; then
         printf 'wsl'
     elif _is_container; then
         printf 'container'
-    elif [[ "$(_get_env)" != "default" && -n "$(_get_env)" ]]; then
-        printf '%s' "$(_get_env)"
+    elif env_val="$(_get_env)" && [[ "$env_val" != "default" && -n "$env_val" ]]; then
+        printf '%s' "$env_val"
     else
         local os
         os="$(uname -s 2>/dev/null || echo "linux")"
@@ -157,15 +158,25 @@ _check_bins_scoped() {
         if [[ "$b" == /* && ( -e "$b" || -r "$b" ) ]]; then
             _add_cand "$b"
         fi
+        local mise_cmd="" mise_bin="" mise_checked=false
+        if command -v mise >/dev/null 2>&1; then
+            mise_cmd="mise"
+        elif [[ -x "$HOME/.local/bin/mise" ]]; then
+            mise_cmd="$HOME/.local/bin/mise"
+        fi
+        _resolve_mise_bin() {
+            if [[ "$mise_checked" == false ]]; then
+                mise_checked=true
+                [[ -n "$mise_cmd" ]] && mise_bin="$("$mise_cmd" which "$b" 2>/dev/null || true)"
+            fi
+        }
+
         local p
         while IFS= read -r p; do
             if [[ -n "$p" && -x "$p" ]]; then
                 if [[ "$p" == */mise/shims/* ]]; then
-                    local mise_chk=""
-                    command -v mise >/dev/null 2>&1 && mise_chk="mise" || { [[ -x "$HOME/.local/bin/mise" ]] && mise_chk="$HOME/.local/bin/mise"; }
-                    if [[ -n "$mise_chk" && -n "$("$mise_chk" which "$b" 2>/dev/null || true)" ]]; then
-                        _add_cand "$p"
-                    fi
+                    _resolve_mise_bin
+                    [[ -n "$mise_bin" ]] && _add_cand "$p"
                 else
                     _add_cand "$p"
                 fi
@@ -178,17 +189,8 @@ _check_bins_scoped() {
                 [[ -x "$udir/$b" ]] && _add_cand "$udir/$b"
             done
 
-            local mise_cmd=""
-            if command -v mise >/dev/null 2>&1; then
-                mise_cmd="mise"
-            elif [[ -x "$HOME/.local/bin/mise" ]]; then
-                mise_cmd="$HOME/.local/bin/mise"
-            fi
-            if [[ -n "$mise_cmd" ]]; then
-                local mise_bin
-                mise_bin="$("$mise_cmd" which "$b" 2>/dev/null || true)"
-                [[ -n "$mise_bin" && -x "$mise_bin" ]] && _add_cand "$mise_bin"
-            fi
+            _resolve_mise_bin
+            [[ -n "$mise_bin" && -x "$mise_bin" ]] && _add_cand "$mise_bin"
 
             local s_root
             for s_root in "${SDKMAN_DIR:-}" "${XDG_DATA_HOME:-$HOME/.local/share}/sdkman" "$HOME/.sdkman"; do

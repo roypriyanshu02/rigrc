@@ -1,4 +1,4 @@
-.PHONY: all build test lint fmt fmt-check check clean
+.PHONY: all build test lint check-urls fmt fmt-check check clean
 
 all: build
 
@@ -10,6 +10,9 @@ test: build
 
 lint: build
 	./rigrc.sh --lint
+
+check-urls: build
+	./rigrc.sh --lint --online
 
 fmt:
 	./rigrc.sh --fmt

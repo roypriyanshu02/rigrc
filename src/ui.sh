@@ -57,7 +57,7 @@ log_action()  { local ind="${LOG_INDENT:-  }"; printf '%s%s\n' "$ind" "$1" >&2; 
 
 _ui_header() {
     local title="$1"
-    if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
         printf '\n%s\n\n' "${BOLD}${title}${RESET}" >&2
     else
         printf '\n%s\n\n' "$title" >&2
@@ -330,12 +330,12 @@ _ui_multiselect() {
     [[ $max_visible -lt 5 ]] && max_visible=5
     [[ $max_visible -gt $total ]] && max_visible=$total
     local menu_height=$(( max_visible + 3 ))
+    local cols=80
+    if command -v tput >/dev/null 2>&1; then
+        cols="$(tput cols 2>/dev/null || echo 80)"
+    fi
 
     _render_ms_menu() {
-        local cols=80
-        if command -v tput >/dev/null 2>&1; then
-            cols="$(tput cols 2>/dev/null || echo 80)"
-        fi
         local ind="${LOG_INDENT:-  }"
         local max_line_width=$(( cols - 1 ))
         [[ $max_line_width -lt 20 ]] && max_line_width=20
@@ -478,14 +478,16 @@ _ui_multiselect() {
 
     # WINCH signal trap for window resizing
     _on_winch() {
+        local old_height=$menu_height
         if command -v tput >/dev/null 2>&1; then
             term_lines="$(tput lines 2>/dev/null || echo 24)"
+            cols="$(tput cols 2>/dev/null || echo 80)"
         fi
         max_visible=$(( term_lines - 6 ))
         [[ $max_visible -lt 5 ]] && max_visible=5
         [[ $max_visible -gt $total ]] && max_visible=$total
         menu_height=$(( max_visible + 3 ))
-        printf '\r\033[%dA\033[J' "$menu_height" >&2
+        printf '\r\033[%dA\033[J' "$old_height" >&2
         _render_ms_menu
     }
     trap '_on_winch' WINCH
@@ -531,7 +533,7 @@ _ui_multiselect() {
                 ;;
             " "|x|X)
                 local cur_lock="${_ms_locks[$selected]:-}"
-                if [[ "$cur_lock" != "required" && "$cur_lock" != "config" && "$cur_lock" != "installed:"* && "$cur_lock" != "unsupported:"* && "$cur_lock" != "disabled"* ]]; then
+                if [[ "$cur_lock" != "required" && "$cur_lock" != "config" && "$cur_lock" != "installed"* && "$cur_lock" != "unsupported:"* && "$cur_lock" != "disabled"* ]]; then
                     if [[ "${_ms_states[$selected]:-0}" -eq 1 ]]; then
                         _ms_states[$selected]=0
                     else
@@ -544,7 +546,7 @@ _ui_multiselect() {
                 local j
                 for j in "${!_ms_items[@]}"; do
                     local j_lock="${_ms_locks[$j]:-}"
-                    if [[ "$j_lock" != "required" && "$j_lock" != "config" && "$j_lock" != "installed:"* && "$j_lock" != "unsupported:"* && "$j_lock" != "disabled"* ]]; then
+                    if [[ "$j_lock" != "required" && "$j_lock" != "config" && "$j_lock" != "installed"* && "$j_lock" != "unsupported:"* && "$j_lock" != "disabled"* ]]; then
                         if [[ "${_ms_states[$j]:-0}" -ne 1 ]]; then
                             all_toggleable_checked=0
                             break
@@ -553,7 +555,7 @@ _ui_multiselect() {
                 done
                 for j in "${!_ms_items[@]}"; do
                     local j_lock="${_ms_locks[$j]:-}"
-                    if [[ "$j_lock" != "required" && "$j_lock" != "config" && "$j_lock" != "installed:"* && "$j_lock" != "unsupported:"* && "$j_lock" != "disabled"* ]]; then
+                    if [[ "$j_lock" != "required" && "$j_lock" != "config" && "$j_lock" != "installed"* && "$j_lock" != "unsupported:"* && "$j_lock" != "disabled"* ]]; then
                         if [[ $all_toggleable_checked -eq 1 ]]; then
                             _ms_states[$j]=0
                         else
@@ -583,7 +585,7 @@ _ui_multiselect() {
         local lk="${_ms_locks[$k]:-}"
         local s="${_ms_states[$k]:-0}"
         if [[ "$lk" == "required" || "$s" -eq 1 ]]; then
-            if [[ "$lk" != "unsupported:"* && "$lk" != "disabled:"* ]]; then
+            if [[ "$lk" != "unsupported:"* && "$lk" != "disabled"* ]]; then
                 chosen_ids+=("${_ms_items[$k]}")
                 chosen_lbls+=("${_ms_labels[$k]:-${_ms_items[$k]}}")
             fi
@@ -607,7 +609,7 @@ _set_term_title() {
 _ui_phase() {
     local title="${3:-$1}"
     _set_term_title "Dotfiles: ${title}"
-    if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
         printf '\n%s\n' "${CLR_TEXT}${BOLD}${title}${RESET}" >&2
     else
         printf '\n%s\n' "$title" >&2
@@ -687,6 +689,9 @@ _run_with_spinner() {
             fi
         fi
         rm -f "$cmd_log" 2>/dev/null || true
+        local _ntf=() _tf
+        for _tf in "${_TRACKED_TMP_FILES[@]}"; do [[ "$_tf" != "$cmd_log" ]] && _ntf+=("$_tf"); done
+        _TRACKED_TMP_FILES=("${_ntf[@]}")
         return $rc
     fi
 
@@ -776,6 +781,9 @@ _run_with_spinner() {
         fi
     fi
     rm -f "$cmd_log" 2>/dev/null || true
+    local _ntf=() _tf
+    for _tf in "${_TRACKED_TMP_FILES[@]}"; do [[ "$_tf" != "$cmd_log" ]] && _ntf+=("$_tf"); done
+    _TRACKED_TMP_FILES=("${_ntf[@]}")
     return $rc
 }
 

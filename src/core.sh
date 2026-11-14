@@ -3,6 +3,11 @@
 #  CORE FOUNDATION (Environment, Traps, Supervisor & Sudo)
 # =============================================================================
 
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+    printf 'Error: rigrc requires Bash 4.3+ (found %s).\n' "${BASH_VERSION:-unknown}" >&2
+    exit 1
+fi
+
 set -eEuo pipefail
 shopt -s inherit_errexit 2>/dev/null || true  # Bash 4.4+: command substitutions inherit set -e
 
@@ -62,9 +67,12 @@ _refresh_path() {
         esac
     done
 }
+_ORIG_PATH="${_ORIG_PATH:-$PATH}"
 _refresh_path
 
-DRY_RUN=false
+DRY_RUN="${DRY_RUN:-false}"
+SHOW_DIFF="${SHOW_DIFF:-false}"
+LINT_ONLINE="${LINT_ONLINE:-false}"
 VERBOSE="${VERBOSE:-false}"
 VERIFY_SCRIPTS="${VERIFY_SCRIPTS:-false}"
 FORCE="${FORCE:-false}"
@@ -139,9 +147,8 @@ _cleanup() {
     fi
 
     # Remove backup dir if empty (no files backed up)
-    if [[ -n "${BACKUP_DIR:-}" && -d "$BACKUP_DIR" ]] \
-    && [[ -z "$(find "$BACKUP_DIR" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
-        rm -rf "$BACKUP_DIR"
+    if [[ -n "${BACKUP_DIR:-}" && -d "$BACKUP_DIR" ]]; then
+        rmdir "$BACKUP_DIR" 2>/dev/null || true
     fi
     if [[ -n "${_BUNDLE_WORKDIR:-}" && -d "$_BUNDLE_WORKDIR" ]]; then
         rm -rf "$_BUNDLE_WORKDIR"
@@ -150,7 +157,13 @@ _cleanup() {
         rm -f "${_TRACKED_TMP_FILES[@]}" 2>/dev/null || true
         _TRACKED_TMP_FILES=()
     fi
-    [[ "$code" -ne 0 ]] && log_error "Setup interrupted with exit code $code." || true
+    if [[ "$code" -ne 0 ]]; then
+        if declare -F log_error >/dev/null 2>&1; then
+            log_error "Setup interrupted with exit code $code." || true
+        else
+            printf 'Error: Setup interrupted with exit code %s.\n' "$code" >&2
+        fi
+    fi
 }
 trap '_cleanup $?' EXIT
 trap '_cleanup 130; trap - INT;  kill -INT  "$$"' INT
@@ -205,10 +218,10 @@ _run_retry() {
 
         rc=0
         _LAST_CMD_ERROR=""
-        if [[ "${VERBOSE:-false}" == true ]]; then
-            "$@" || rc=$?
-        else
+        if declare -F _run_with_spinner >/dev/null 2>&1; then
             _run_with_spinner "$label" "$@" || rc=$?
+        else
+            "$@" || rc=$?
         fi
 
         if [[ $rc -eq 0 ]]; then

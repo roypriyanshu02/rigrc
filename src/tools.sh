@@ -25,7 +25,11 @@ _format_manifest() {
     for cfg in "${targets[@]}"; do
         [[ -f "$cfg" ]] || continue
         local tmp_cfg
-        tmp_cfg="$(umask 077 && mktemp "${cfg}.XXXXXX")"
+        if [[ "$mode" == "--check-only" ]]; then
+            tmp_cfg="$(umask 077 && mktemp "${TMPDIR:-/tmp}/rigrc_fmt_XXXXXX")"
+        else
+            tmp_cfg="$(umask 077 && mktemp "${cfg}.XXXXXX")"
+        fi
         _TRACKED_TMP_FILES+=("$tmp_cfg")
         sed 's/[[:space:]]*$//' "$cfg" > "$tmp_cfg"
         [[ -n "$(tail -c 1 "$tmp_cfg" 2>/dev/null)" ]] && echo "" >> "$tmp_cfg"
@@ -106,9 +110,9 @@ _lint_manifest() {
 
             local p_scope="${_CONF_PKG_SCOPE["$conf_file"]:-system}"
             case "$p_scope" in
-                system|user|script) ;;
+                system|native|user|script) ;;
                 *)
-                    log_error "$rel_file: Invalid scope '$p_scope'. Allowed scopes: system, user, script."
+                    log_error "$rel_file: Invalid scope '$p_scope'. Allowed scopes: system, native, user, script."
                     errors=$((errors + 1))
                     ;;
             esac
@@ -157,6 +161,7 @@ _lint_manifest() {
                     errors=$((errors + 1))
                 fi
             elif [[ "$cur_sec" == "config" && "$in_tmpl" == false && "$line" == *"="* ]]; then
+                [[ -z "$line" || "$line" == '#'* ]] && continue
                 local raw_k="${line%%=*}"
                 raw_k="${raw_k#"${raw_k%%[![:space:]]*}"}"; raw_k="${raw_k%"${raw_k##*[![:space:]]}"}"
                 local k_lower="${raw_k,,}"
@@ -189,8 +194,9 @@ _lint_manifest() {
 
     if [[ -n "${_CONF_PKG_KEYS["global:groups"]:-}" ]]; then
         local raw_ig="${_CONF_PKG_KEYS["global:groups"]//[()]/}"
-        local g
-        for g in ${raw_ig//,/ }; do
+        local _ig_arr=() g
+        read -ra _ig_arr <<< "${raw_ig//,/ }"
+        for g in "${_ig_arr[@]}"; do
             [[ -z "$g" ]] && continue
             if [[ " ${valid_groups[*]} " != *" $g "* ]]; then
                 log_error "Configuration references unknown package group: '$g'"
@@ -203,8 +209,9 @@ _lint_manifest() {
     local -a declared_pkgs=()
     if [[ -n "${_CONF_PKG_KEYS["global:packages"]:-}" ]]; then
         local raw_pkgs="${_CONF_PKG_KEYS["global:packages"]//[()]/}"
-        local p
-        for p in ${raw_pkgs//,/ }; do
+        local _pk_arr=() p
+        read -ra _pk_arr <<< "${raw_pkgs//,/ }"
+        for p in "${_pk_arr[@]}"; do
             [[ -z "$p" ]] && continue
             declared_pkgs+=("$p")
             if ! _find_pkg_manifest "$p" >/dev/null 2>&1; then
@@ -217,8 +224,9 @@ _lint_manifest() {
     # Validate exclude list and check conflicts
     if [[ -n "${_CONF_PKG_KEYS["global:exclude"]:-}" ]]; then
         local raw_ex="${_CONF_PKG_KEYS["global:exclude"]//[()]/}"
-        local ep
-        for ep in ${raw_ex//,/ }; do
+        local _ex_arr=() ep
+        read -ra _ex_arr <<< "${raw_ex//,/ }"
+        for ep in "${_ex_arr[@]}"; do
             [[ -z "$ep" ]] && continue
             if ! _find_pkg_manifest "$ep" >/dev/null 2>&1; then
                 log_error "Configuration references unknown package in 'exclude': '$ep'"
@@ -231,9 +239,38 @@ _lint_manifest() {
         done
     fi
 
-    if ! _format_manifest "$GROUPS_CONF" --check-only; then
+    if ! _format_manifest "$PACKAGES_DIR"/*/*.conf "$GROUPS_CONF" "$SCRIPT_DIR"/*.conf --check-only; then
         log_warn "Configuration files need formatting. Run './rigrc.sh --format' to fix."
         errors=$((errors + 1))
+    fi
+
+    if [[ "${LINT_ONLINE:-false}" == true ]]; then
+        if ! command -v curl >/dev/null 2>&1; then
+            log_error "curl is required for --lint --online URL checks."
+            errors=$((errors + 1))
+        else
+            log_info "Probing external package installer URLs..."
+            local -A _seen_urls=()
+            local u_file u_line u_url
+            for u_file in "$PACKAGES_DIR"/*/*.conf; do
+                [[ -f "$u_file" ]] || continue
+                while IFS= read -r u_line; do
+                    [[ "$u_line" =~ ^[[:space:]]*(cmd|prep|post|[a-z]+\.(cmd|prep|post))[[:space:]]*= ]] || continue
+                    while [[ "$u_line" =~ (https://[^[:space:]\"\'\;\|\&\)]+) ]]; do
+                        u_url="${BASH_REMATCH[1]}"
+                        u_line="${u_line#*"$u_url"}"
+                        [[ "$u_url" == *'$'* || "$u_url" == *'{'* ]] && continue
+                        [[ -n "${_seen_urls["$u_url"]:-}" ]] && continue
+                        _seen_urls["$u_url"]=1
+                        if ! curl -fsSLI --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 10 -o /dev/null "$u_url" 2>/dev/null \
+                          && ! curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 10 --range 0-0 -o /dev/null "$u_url" 2>/dev/null; then
+                            log_error "Unreachable URL in ${u_file#"$SCRIPT_DIR/"}: $u_url"
+                            errors=$((errors + 1))
+                        fi
+                    done
+                done < "$u_file"
+            done
+        fi
     fi
 
     if [[ "$errors" -eq 0 ]]; then
@@ -323,7 +360,7 @@ _doctor_check() {
 
     # 4. Environment & Directories
     printf "\n  %s[4/6]%s %s\n" "${CLR_MUTED}" "${RESET}" "${BOLD}Environment and Directories${RESET}"
-    if [[ ":$PATH:" == *":$HOME/.local/bin:"* ]]; then
+    if [[ ":${_ORIG_PATH:-$PATH}:" == *":$HOME/.local/bin:"* ]]; then
         log_success "PATH contains $HOME/.local/bin"
     else
         log_warn "PATH does not include $HOME/.local/bin"
@@ -347,10 +384,15 @@ _doctor_check() {
 
     # 5. Broken Symlink Check
     printf "\n  %s[5/6]%s %s\n" "${CLR_MUTED}" "${RESET}" "${BOLD}Symlink Integrity${RESET}"
-    local broken_links=() link
+    local broken_links=() link target_l
     while IFS= read -r -d '' link; do
-        [[ ! -e "$link" ]] && broken_links+=("$link")
-    done < <(find "$HOME" "$HOME/.config" -maxdepth 1 -type l -print0 2>/dev/null)
+        if [[ ! -e "$link" ]]; then
+            target_l="$(readlink "$link" 2>/dev/null || true)"
+            if [[ "$target_l" == "$DOTFILES_DIR"* || "$target_l" == *"/.dotfiles/"* ]]; then
+                broken_links+=("$link")
+            fi
+        fi
+    done < <(find "$HOME" -maxdepth 1 -type l -print0 2>/dev/null; [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}" ]] && find "${XDG_CONFIG_HOME:-$HOME/.config}" -maxdepth 4 -type l -print0 2>/dev/null)
 
     if [[ ${#broken_links[@]} -eq 0 ]]; then
         log_success "No broken symlinks found."
@@ -380,7 +422,7 @@ _doctor_check() {
             for conf_file in "$gdir"/*.conf; do
                 [[ ! -f "$conf_file" ]] && continue
                 total_pkgs=$((total_pkgs + 1))
-                pkg="$(basename "$conf_file" .conf)"
+                pkg="${conf_file##*/}"; pkg="${pkg%.conf}"
                 _parse_manifest_file "$conf_file" "$pkg"
                 bin="${pkg_bin:-$pkg}"
                 scope="$pkg_scope"
@@ -420,44 +462,57 @@ _doctor_check() {
 }
 
 _clean_broken_symlinks() {
-    log_info "Scanning for broken symlinks..."
-    local link count=0
+    log_info "Scanning for broken dotfile symlinks..."
+    local link target_l count=0
     while IFS= read -r -d '' link; do
         if [[ ! -e "$link" ]]; then
-            log_info "Removing broken symlink: ${link}"
-            rm -f "$link"
-            count=$((count + 1))
+            target_l="$(readlink "$link" 2>/dev/null || true)"
+            if [[ "$target_l" == "$DOTFILES_DIR"* || "$target_l" == *"/.dotfiles/"* ]]; then
+                log_info "Removing broken symlink: ${link}"
+                rm -f "$link"
+                count=$((count + 1))
+            fi
         fi
-    done < <(find "$HOME" "$HOME/.config" -maxdepth 1 -type l -print0 2>/dev/null)
+    done < <(find "$HOME" -maxdepth 1 -type l -print0 2>/dev/null; [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}" ]] && find "${XDG_CONFIG_HOME:-$HOME/.config}" -maxdepth 4 -type l -print0 2>/dev/null)
     log_success "Removed ${count} broken symlink(s)."
     exit 0
 }
 
+_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
 _export_diagnostics() {
     local outfile="${1:-dotfiles-diagnostics.json}"
-    local distro arch pm conds
+    local distro arch pm conds env_val ts
+    ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date)"
     distro="$(_get_distro_name)"
     arch="$(_get_arch)"
     pm="$(_detect_pm)"
     conds="$(_get_detected_conds)"
+    env_val="$(_get_env)"
 
     cat << EOF > "$outfile"
 {
-  "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date)",
-  "rigrc_version": "${RIGRC_VERSION}",
-  "distro": "${distro}",
-  "arch": "${arch}",
-  "package_manager": "${pm}",
-  "conditions": "${conds}",
-  "environment": "$(_get_env)",
-  "bash_version": "${BASH_VERSION}",
+  "timestamp": "$(_json_escape "$ts")",
+  "rigrc_version": "$(_json_escape "$RIGRC_VERSION")",
+  "distro": "$(_json_escape "$distro")",
+  "arch": "$(_json_escape "$arch")",
+  "package_manager": "$(_json_escape "$pm")",
+  "conditions": "$(_json_escape "$conds")",
+  "environment": "$(_json_escape "$env_val")",
+  "bash_version": "$(_json_escape "$BASH_VERSION")",
   "failed_packages": [
 $(local i=0; for fp in "${_FAILED_PACKAGES[@]}"; do
     local r="${_FAILURE_REASONS["$fp"]:-unknown}"
-    r="${r//\\/\\\\}"; r="${r//\"/\\\"}"; r="${r//$'\n'/ }"
-    local fp_esc="${fp//\\/\\\\}"; fp_esc="${fp_esc//\"/\\\"}"
     [[ $i -gt 0 ]] && printf ',\n'
-    printf '    {"package": "%s", "reason": "%s"}' "$fp_esc" "$r"
+    printf '    {"package": "%s", "reason": "%s"}' "$(_json_escape "$fp")" "$(_json_escape "$r")"
     i=$((i+1))
   done)
   ]
