@@ -365,5 +365,52 @@ assert_eq "${HOME}/.agents/AGENTS.md" "$(readlink "${HOME}/.config/opencode/AGEN
 assert_eq "not a dir" "$(cat "${HOME}/.gemini/config")" "_sync_agent_instructions skips non-directory parent"
 rm -rf "${HOME}/.agents" "${HOME}/.codex" "${HOME}/.copilot" "${HOME}/.gemini" "${HOME}/.config/opencode"
 
+# Test _rollback_latest_backup replaces stow symlink without overwriting $DOTFILES_DIR
+mkdir -p "${DOTFILES_DIR}" "${HOME}/.dotfiles.bak/20991231_235957"
+printf 'new stow content\n' > "${DOTFILES_DIR}/.rb_test"
+ln -sfn "${DOTFILES_DIR}/.rb_test" "${HOME}/.rb_test"
+printf 'original content\n' > "${HOME}/.dotfiles.bak/20991231_235957/.rb_test"
+assert_success "_rollback_latest_backup over symlink succeeds" _rollback_latest_backup "20991231_235957"
+assert_eq "original content" "$(cat "${HOME}/.rb_test")" "_rollback_latest_backup restores original content"
+assert_eq "new stow content" "$(cat "${DOTFILES_DIR}/.rb_test")" "_rollback_latest_backup does not overwrite DOTFILES_DIR target"
+assert_failure "_rollback_latest_backup replaces symlink with regular file" test -L "${HOME}/.rb_test"
+rm -rf "${HOME}/.rb_test" "${DOTFILES_DIR}/.rb_test" "${HOME}/.dotfiles.bak/20991231_235957"
+
+# Test brew native package dry-run installation
+cat << 'EOF' > "${TEST_TMP}/brew_pkg.conf"
+[package]
+name = brew_test_pkg_99
+binaries = nonexistent_brew_bin_99
+scope = system
+brew = brew_test_pkg_99
+EOF
+_PM="brew"
+DRY_RUN=true
+_FAILED_PACKAGES=()
+_install_single_package "${TEST_TMP}/brew_pkg.conf" "brew_test_pkg_99"
+assert_eq "0" "${#_FAILED_PACKAGES[@]}" "brew native package succeeds in DRY_RUN"
+DRY_RUN=false
+
+# Test _eval_pkg_menu_state evaluates cond/disabled for custom packages
+_ev_lock="" _ev_state=0
+_eval_pkg_menu_state "cust_dis" "cust_dis" "cust_dis" "user" "disabled:true" _ev_lock _ev_state
+assert_eq "disabled" "$_ev_lock" "_eval_pkg_menu_state marks disabled:true"
+assert_eq "0" "$_ev_state" "_eval_pkg_menu_state sets state=0 for disabled"
+_eval_pkg_menu_state "cust_cond" "cust_cond" "cust_cond" "user" "cond:nonexistent_arch_xyz" _ev_lock _ev_state
+assert_contains "$_ev_lock" "unsupported:" "_eval_pkg_menu_state marks unmet cond unsupported"
+
+# Test deploy_global_templates executes post= hook with colons
+_CONF_TMPL_BUF["global"]="# target: ~/.post_hook_test flags: once post=printf 'ok:colon' > '${TEST_TMP}/hook_out.txt'"$'\n'"hello"$'\n'"__TMPL_SEP__"
+deploy_global_templates
+assert_eq "ok:colon" "$(cat "${TEST_TMP}/hook_out.txt" 2>/dev/null || true)" "deploy_global_templates runs post= hook preserving colons"
+rm -f "${DOTFILES_DIR}/.post_hook_test" "${TEST_TMP}/hook_out.txt"
+
+# Test SHOW_DIFF=true outputs unified diff when template content changes
+printf 'old line\n' > "${DOTFILES_DIR}/.diff_test"
+SHOW_DIFF=true DRY_RUN=true _write_file "~/.diff_test" $'new line\n' "override" 2>"${TEST_TMP}/diff_out.txt"
+assert_contains "$(cat "${TEST_TMP}/diff_out.txt")" "-old line" "SHOW_DIFF prints removed line in unified diff"
+assert_contains "$(cat "${TEST_TMP}/diff_out.txt")" "+new line" "SHOW_DIFF prints added line in unified diff"
+rm -f "${DOTFILES_DIR}/.diff_test" "${TEST_TMP}/diff_out.txt"
+
 echo "  Section Results: ${PASSED_COUNT} passed, ${FAILED_COUNT} failed."
 [[ $FAILED_COUNT -eq 0 ]] || exit 1

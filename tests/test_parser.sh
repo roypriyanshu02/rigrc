@@ -268,5 +268,37 @@ assert_contains "$tmpl_parsed" "line with # target: inside body" "[/template] pr
 assert_failure "[/template] excludes subsequent banner comment" bash -c "printf '%s' \"\$1\" | grep -q 'Banner comment'" _ "$tmpl_parsed"
 assert_eq "curl" "${_CONF_PKG_KEYS["global:exclude"]:-}" "[/template] closes block before [config]"
 
+# Test template header preserves colons in cond: and post=
+_parse_section_header "template:~/.config/test.conf:once:cond:wsl:post=echo http://example.com" _t _i _m _v
+assert_eq "once cond:wsl post=echo http://example.com" "$_m" "_parse_section_header preserves colons in cond: and post="
+
+# Test Layer 3 !delete, :override, and :append against Layer 2 group/pkg keys
+reset_test_state
+cat << 'EOF' > "${TEST_TMP}/user_override.conf"
+[package:git]
+description = !delete
+
+[package:curl:override]
+name = custom-curl
+
+[bashrc:git:append]
+export GIT_TEST_APPEND=1
+EOF
+CONFIG_FILE="${TEST_TMP}/user_override.conf"
+_preload_all_manifests "$PACKAGES_DIR"
+assert_eq "" "${_CONF_PKG_DESC["$PACKAGES_DIR/core/git.conf"]:-}" "!delete clears inherited Layer 2 description"
+assert_eq "custom-curl" "${_CONF_PKG_NAME["$PACKAGES_DIR/core/curl.conf"]:-}" ":override sets new key"
+assert_eq "" "${_CONF_PKG_DESC["$PACKAGES_DIR/core/curl.conf"]:-}" ":override discards unmentioned Layer 2 keys"
+assert_contains "${_CONF_BASHRC["$PACKAGES_DIR/core/git.conf"]:-}" "GIT_TEST_APPEND=1" ":append preserves Layer 2 bashrc and appends Layer 3"
+
+# Test _get_pkg_key Layer 3 > Layer 2 precedence and !delete
+_CONF_PKG_KEYS["core/demo:cmd"]="layer2_cmd"
+_CONF_PKG_KEYS["demo:cmd"]="layer3_cmd"
+_get_pkg_key "demo" "demo" "core/demo" "cmd"
+assert_eq "layer3_cmd" "$REPLY" "_get_pkg_key prefers Layer 3 over Layer 2"
+_CONF_PKG_DELETED["demo:cmd"]=1
+_get_pkg_key "demo" "demo" "core/demo" "cmd"
+assert_eq "" "$REPLY" "_get_pkg_key honors !delete over Layer 2"
+
 echo "  Section Results: ${PASSED_COUNT} passed, ${FAILED_COUNT} failed."
 [[ $FAILED_COUNT -eq 0 ]] || exit 1
