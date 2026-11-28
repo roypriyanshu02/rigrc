@@ -352,5 +352,18 @@ rm -f "${HOME}/valid.txt"
 assert_success "_rollback_latest_backup handles snapshots cleanly" _rollback_latest_backup "20991231_235958"
 assert_success "_rollback_latest_backup restored valid file" test -f "${HOME}/valid.txt"
 
+# Test _sync_agent_instructions creates/repairs symlinks and preserves regular files
+mkdir -p "${HOME}/.agents" "${HOME}/.codex" "${HOME}/.copilot" "${HOME}/.gemini"
+printf '# Global\n' > "${HOME}/.agents/AGENTS.md"
+printf 'custom file\n' > "${HOME}/.codex/AGENTS.md"
+ln -sf "/nonexistent/stale.md" "${HOME}/.copilot/copilot-instructions.md"
+printf 'not a dir\n' > "${HOME}/.gemini/config"
+_sync_agent_instructions
+assert_eq "custom file" "$(cat "${HOME}/.codex/AGENTS.md")" "_sync_agent_instructions preserves pre-existing regular file"
+assert_eq "${HOME}/.agents/AGENTS.md" "$(readlink "${HOME}/.copilot/copilot-instructions.md")" "_sync_agent_instructions repairs stale symlink"
+assert_eq "${HOME}/.agents/AGENTS.md" "$(readlink "${HOME}/.config/opencode/AGENTS.md")" "_sync_agent_instructions links opencode AGENTS.md"
+assert_eq "not a dir" "$(cat "${HOME}/.gemini/config")" "_sync_agent_instructions skips non-directory parent"
+rm -rf "${HOME}/.agents" "${HOME}/.codex" "${HOME}/.copilot" "${HOME}/.gemini" "${HOME}/.config/opencode"
+
 echo "  Section Results: ${PASSED_COUNT} passed, ${FAILED_COUNT} failed."
 [[ $FAILED_COUNT -eq 0 ]] || exit 1

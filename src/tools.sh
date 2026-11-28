@@ -75,6 +75,10 @@ _lint_manifest() {
             while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
                 line="${raw_line#"${raw_line%%[![:space:]]*}"}"
                 line="${line%"${line##*[![:space:]]}"}"
+                if [[ "$in_tmpl" == true && "$line" == "[/template]" ]]; then
+                    in_tmpl=false
+                    continue
+                fi
                 if [[ "$line" =~ ^\[(.*)\]$ ]]; then
                     local header="${BASH_REMATCH[1]}"
                     local sec_type="" sec_ident="" sec_mod="" is_valid=0
@@ -132,6 +136,11 @@ _lint_manifest() {
         while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
             line="${raw_line#"${raw_line%%[![:space:]]*}"}"
             line="${line%"${line##*[![:space:]]}"}"
+            if [[ "$in_tmpl" == true && "$line" == "[/template]" ]]; then
+                in_tmpl=false
+                cur_sec=""
+                continue
+            fi
             if [[ "$line" =~ ^\[(.*)\]$ ]]; then
                 local header="${BASH_REMATCH[1]}"
                 local sec_type="" sec_ident="" sec_mod="" is_valid=0

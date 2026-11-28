@@ -485,6 +485,29 @@ deploy_stow() {
     fi
 }
 
+# Symlink ~/.agents/AGENTS.md into supported AI CLI global config paths
+_sync_agent_instructions() {
+    local ag_src="$HOME/.agents/AGENTS.md"
+    [[ -f "$ag_src" ]] || return 0
+    local ag_link ag_dir
+    for ag_link in \
+        "$HOME/.gemini/config/AGENTS.md" \
+        "$HOME/.codex/AGENTS.md" \
+        "$HOME/.config/opencode/AGENTS.md" \
+        "$HOME/.copilot/copilot-instructions.md"; do
+        ag_dir="${ag_link%/*}"
+        [[ -e "$ag_dir" && ! -d "$ag_dir" ]] && continue
+        [[ -e "$ag_link" && ! -L "$ag_link" ]] && continue
+        if [[ ! -L "$ag_link" || "$(readlink "$ag_link" 2>/dev/null || true)" != "$ag_src" ]]; then
+            if [[ "${DRY_RUN:-false}" == true ]]; then
+                log_action "Would link global agent instructions: ${ag_link}"
+            else
+                mkdir -p "$ag_dir" && ln -sf "$ag_src" "$ag_link"
+            fi
+        fi
+    done
+}
+
 # =============================================================================
 #  SYSTEM & TOOL INTEGRATIONS (Git, SSH, WSL)
 # =============================================================================

@@ -309,6 +309,7 @@ _main() {
 
     # Stow all generated dotfiles from dotfiles repository into $HOME.
     deploy_stow
+    _sync_agent_instructions
 
     # Re-generate mise shims for dynamically installed tools
     if [[ "$DRY_RUN" != true ]]; then

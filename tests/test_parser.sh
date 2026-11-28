@@ -247,5 +247,26 @@ assert_eq "bat, ripgrep, zstd" "${_CONF_PKG_KEYS["global:packages"]:-}" "Multili
 assert_eq "docker" "${_CONF_PKG_KEYS["global:exclude"]:-}" "Case-insensitive EXCLUDE normalizes to global:exclude"
 assert_eq "wsl" "${_CONF_PKG_KEYS["global:cond"]:-}" "Case-insensitive Cond normalizes to global:cond"
 
+# Test [/template] closing tag stops trailing comment bleed and preserves '# target:' in body
+reset_test_state
+tmpl_close_cfg="${TEST_TMP}/tmpl_close.conf"
+cat << 'EOF' > "$tmpl_close_cfg"
+[template:~/.agents/test.md:override]
+# Heading
+line with # target: inside body
+[/template]
+
+# Banner comment that must not bleed into template
+[config]
+exclude = curl
+EOF
+
+_parse_single_conf_file "$tmpl_close_cfg" "global"
+tmpl_parsed="${_CONF_TMPL_BUF["~/.agents/test.md"]:-}"
+assert_contains "$tmpl_parsed" "# target: ~/.agents/test.md flags: override" "[/template] prepends target header even when body mentions '# target:'"
+assert_contains "$tmpl_parsed" "line with # target: inside body" "[/template] preserves body line"
+assert_failure "[/template] excludes subsequent banner comment" bash -c "printf '%s' \"\$1\" | grep -q 'Banner comment'" _ "$tmpl_parsed"
+assert_eq "curl" "${_CONF_PKG_KEYS["global:exclude"]:-}" "[/template] closes block before [config]"
+
 echo "  Section Results: ${PASSED_COUNT} passed, ${FAILED_COUNT} failed."
 [[ $FAILED_COUNT -eq 0 ]] || exit 1

@@ -355,7 +355,8 @@ _parse_single_conf_file() {
         if [[ "$in_tmpl" == true ]]; then
             local t_target="${cur_ident:-$default_pkg}"
             local formatted_tmpl="$cur_tmpl_buf"
-            if [[ "$formatted_tmpl" != *"# target:"* && "$formatted_tmpl" != "#target:"* ]]; then
+            local first_tmpl_line="${formatted_tmpl%%$'\n'*}"
+            if [[ "$first_tmpl_line" != "# target:"* && "$first_tmpl_line" != "#target:"* ]]; then
                 formatted_tmpl="# target: ${cur_ident:-$default_pkg} flags: ${cur_mod:-append}"$'\n'"$formatted_tmpl"
             fi
             if [[ "${_CONF_TMPL_DIS["$t_target"]:-0}" -ne 1 && "${_CONF_TMPL_DIS["$default_pkg"]:-0}" -ne 1 ]]; then
@@ -372,6 +373,15 @@ _parse_single_conf_file() {
     while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
         line="${raw_line#"${raw_line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
+
+        if [[ "$in_tmpl" == true && "$line" == "[/template]" ]]; then
+            _flush_tmpl
+            cur_type=""
+            cur_ident=""
+            cur_mod="append"
+            cur_last_key=""
+            continue
+        fi
 
         if [[ "$line" =~ ^\[(.*)\]$ ]]; then
             local header="${BASH_REMATCH[1]}"

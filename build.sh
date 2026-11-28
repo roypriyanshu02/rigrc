@@ -79,7 +79,7 @@ _init_bundle_assets() {
     chmod 700 "\$_BUNDLE_WORKDIR"
 
     local payload_archive="\$_BUNDLE_WORKDIR/payload.tar.gz"
-    sed '1,/^__PAYLOAD_BEGIN__\$/d' "\$0" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null) > "\$payload_archive" 2>/dev/null || {
+    sed '1,/^__PAYLOAD_BEGIN__\$/d' "\${BASH_SOURCE[0]}" | (base64 -d 2>/dev/null || base64 -D 2>/dev/null) > "\$payload_archive" 2>/dev/null || {
         printf 'Error: Failed to decode bundle payload.\n' >&2
         rm -rf "\$_BUNDLE_WORKDIR"
         exit 1
