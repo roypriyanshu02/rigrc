@@ -9,7 +9,7 @@ A compiled, standalone single-file script to bootstrap Unix systems. It installs
 ## Quick Start
 
 ```bash
-bash -c "$(curl -fsSL https://github.com/roypriyanshu02/rigrc/releases/latest/download/rigrc.sh)"
+curl -fsSL https://github.com/roypriyanshu02/rigrc/releases/latest/download/rigrc.sh -o rigrc.sh && bash rigrc.sh
 ```
 
 ## Script Options
@@ -22,6 +22,8 @@ OPTIONS
     • -c, --config <file>        Load configuration file
     •     --packages-dir <dir>   Path to custom package manifests directory
     • -v, --verbose              Show verbose command output
+    • -n, --dry-run              Preview changes without modifying the system
+    •     --diff                 Show unified diff before overwriting templates
     • -f, --force, --reset       Overwrite existing files and bypass locks
     •     --env <name>           Run specific environment
     •     --skip-upgrade         Skip system package manager update and upgrade
@@ -30,7 +32,7 @@ OPTIONS
     •     --verify-scripts       Prompt before running custom scripts
     •     --list                 List available packages by group
     •     --fmt, --format        Format configuration and manifest files
-    •     --lint                 Validate manifest and configuration syntax
+    •     --lint [--online]      Validate manifest syntax (and probe URLs with --online)
     •     --clean-symlinks       Remove broken dotfile symlinks in home directory
     •     --rollback [snapshot]  Roll back snapshot from ~/.dotfiles.bak
     •     --export-diagnostics   Export diagnostic snapshot to JSON file
