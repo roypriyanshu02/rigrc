@@ -511,6 +511,26 @@ deploy_stow() {
 # Symlink ~/.agents/AGENTS.md into supported AI CLI global config paths
 _sync_agent_instructions() {
     local ag_src="$HOME/.agents/AGENTS.md"
+    local raw_am="${_CONF_PKG_KEYS["global:agents_md"]:-}"
+    if [[ -n "$raw_am" ]]; then
+        raw_am="${raw_am%\"}"; raw_am="${raw_am#\"}"
+        raw_am="${raw_am%\'}"; raw_am="${raw_am#\'}"
+        if [[ "$raw_am" == ~* ]]; then
+            raw_am="${raw_am/#\~/$HOME}"
+        elif [[ "$raw_am" != /* ]]; then
+            local base_dir="$PWD"
+            [[ -n "${CONFIG_FILE:-}" && -f "$CONFIG_FILE" ]] && base_dir="$(cd "$(dirname "$CONFIG_FILE")" 2>/dev/null && pwd)"
+            raw_am="${base_dir}/$raw_am"
+        fi
+        if [[ -f "$raw_am" ]]; then
+            _write_file "~/.agents/AGENTS.md" "$(cat "$raw_am")" "override"
+            if [[ "${DRY_RUN:-false}" != true && ! -e "$ag_src" && -f "$DOTFILES_DIR/.agents/AGENTS.md" ]]; then
+                mkdir -p "${ag_src%/*}" && ln -sfn "$DOTFILES_DIR/.agents/AGENTS.md" "$ag_src"
+            fi
+        else
+            log_warn "Configured agents_md file not found: ${raw_am}"
+        fi
+    fi
     [[ -f "$ag_src" ]] || return 0
     local ag_link ag_dir
     for ag_link in \

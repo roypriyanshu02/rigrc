@@ -272,6 +272,7 @@ _main() {
     else
         log_warn "Packages directory not found. Skipping package installation."
     fi
+    _install_skills
 
     # ── Phase 6: Dotfiles ──
     _ui_phase "Dotfiles"

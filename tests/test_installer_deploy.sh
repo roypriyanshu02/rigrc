@@ -412,5 +412,37 @@ assert_contains "$(cat "${TEST_TMP}/diff_out.txt")" "-old line" "SHOW_DIFF print
 assert_contains "$(cat "${TEST_TMP}/diff_out.txt")" "+new line" "SHOW_DIFF prints added line in unified diff"
 rm -f "${DOTFILES_DIR}/.diff_test" "${TEST_TMP}/diff_out.txt"
 
+# Test _install_skills in DRY_RUN and when bunx/npx are absent
+_CONF_PKG_KEYS["global:skills"]="roypriyanshu02/promptweave, vercel-labs/agent-skills"
+DRY_RUN=true _install_skills 2>"${TEST_TMP}/skills_dry.txt"
+assert_contains "$(cat "${TEST_TMP}/skills_dry.txt")" "Would install skill: roypriyanshu02/promptweave" "_install_skills dry-run logs first skill"
+assert_contains "$(cat "${TEST_TMP}/skills_dry.txt")" "Would install skill: vercel-labs/agent-skills" "_install_skills dry-run logs second skill"
+( _refresh_path() { :; }; PATH="/nonexistent" DRY_RUN=false _install_skills 2>"${TEST_TMP}/skills_norun.txt" )
+assert_contains "$(cat "${TEST_TMP}/skills_norun.txt")" "bunx" "_install_skills warns when bunx/npx missing"
+unset '_CONF_PKG_KEYS[global:skills]'
+rm -f "${TEST_TMP}/skills_dry.txt" "${TEST_TMP}/skills_norun.txt"
+
+# Test agents_md config key deploys and symlinks AGENTS.md
+printf '# Custom Agents\n' > "${TEST_TMP}/custom_agents.md"
+_CONF_PKG_KEYS["global:agents_md"]="${TEST_TMP}/custom_agents.md"
+mkdir -p "${HOME}/.codex" "${HOME}/.gemini/config"
+_sync_agent_instructions
+assert_eq "# Custom Agents" "$(cat "${HOME}/.agents/AGENTS.md")" "agents_md deploys to ~/.agents/AGENTS.md"
+assert_eq "${HOME}/.agents/AGENTS.md" "$(readlink "${HOME}/.codex/AGENTS.md")" "agents_md links to ~/.codex/AGENTS.md"
+unset '_CONF_PKG_KEYS[global:agents_md]'
+rm -rf "${HOME}/.agents" "${HOME}/.codex" "${HOME}/.gemini" "${DOTFILES_DIR}/.agents" "${TEST_TMP}/custom_agents.md"
+
+# Test skills group manifest, skill: provider dry-run, and ~/ binaries check
+assert_success "_find_pkg_manifest finds frontend-design skill" _find_pkg_manifest "frontend-design"
+DRY_RUN=true
+_FAILED_PACKAGES=()
+_install_single_package "$PACKAGES_DIR/skills/frontend-design.conf" "frontend-design"
+assert_eq "0" "${#_FAILED_PACKAGES[@]}" "skill: provider succeeds in DRY_RUN"
+DRY_RUN=false
+mkdir -p "${HOME}/.agents/skills/frontend-design"
+printf '# skill\n' > "${HOME}/.agents/skills/frontend-design/SKILL.md"
+assert_success "_check_bins_scoped detects ~/ skill SKILL.md" _check_bins_scoped "~/.agents/skills/frontend-design/SKILL.md" "user"
+rm -rf "${HOME}/.agents"
+
 echo "  Section Results: ${PASSED_COUNT} passed, ${FAILED_COUNT} failed."
 [[ $FAILED_COUNT -eq 0 ]] || exit 1

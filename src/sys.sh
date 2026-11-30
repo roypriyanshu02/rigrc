@@ -155,6 +155,7 @@ _check_bins_scoped() {
             fi
         }
 
+        [[ "$b" == "~/"* ]] && b="$HOME/${b#"~/"}"
         if [[ "$b" == /* && ( -e "$b" || -r "$b" ) ]]; then
             _add_cand "$b"
         fi

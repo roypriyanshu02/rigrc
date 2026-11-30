@@ -545,7 +545,7 @@ _finalize_conf_caches() {
             _get_pk "$pm"; local val="$REPLY"
             [[ -n "$val" ]] && inst_specs+="${pm}:\"${val}\" "
         done
-        for tool in mise uv cargo go bun npm flatpak brew cmd; do
+        for tool in mise uv cargo go bun npm flatpak brew skill cmd; do
             _get_pk "$tool"; local spec="$REPLY"
             [[ -n "$spec" ]] && inst_specs+="${tool}:\"${spec}\" "
         done

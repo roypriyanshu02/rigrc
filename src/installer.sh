@@ -324,6 +324,7 @@ _install_single_package() {
     _get_opt npm "$rest" >/dev/null || true; local npm_spec="$OPT_REPLY"
     _get_opt flatpak "$rest" >/dev/null || true; local flatpak_spec="$OPT_REPLY"
     _get_opt brew "$rest" >/dev/null || true; local brew_spec="$OPT_REPLY"
+    _get_opt skill "$rest" >/dev/null || true; local skill_spec="$OPT_REPLY"
 
     local provider="script"
     if [[ -z "$scmd" ]]; then
@@ -353,6 +354,9 @@ _install_single_package() {
         elif [[ -n "$brew_spec" ]]; then
             provider="brew"
             scmd="brew install ${brew_spec}"
+        elif [[ -n "$skill_spec" ]]; then
+            provider="skill"
+            scmd="if command -v bunx >/dev/null 2>&1; then bunx skills add ${skill_spec} -g -y; elif command -v npx >/dev/null 2>&1; then npx -y skills add ${skill_spec} -g -y; else echo 'skills: bunx or npx (bun/node) is required' >&2; exit 1; fi"
         fi
     fi
 
@@ -800,4 +804,53 @@ install_packages() {
     fi
 
     return 0
+}
+
+_install_skills() {
+    local raw_skills="${_CONF_PKG_KEYS["global:skills"]:-}"
+    [[ -z "$raw_skills" ]] && return 0
+    raw_skills="${raw_skills//[()]/}"
+
+    local -a skill_list=() _raw_arr=()
+    local sk
+    IFS=',' read -ra _raw_arr <<< "$raw_skills"
+    for sk in "${_raw_arr[@]}"; do
+        sk="${sk#"${sk%%[![:space:]]*}"}"
+        sk="${sk%"${sk##*[![:space:]]}"}"
+        [[ -n "$sk" ]] && skill_list+=("$sk")
+    done
+    [[ ${#skill_list[@]} -eq 0 ]] && return 0
+
+    if [[ "${OFFLINE:-false}" == true ]]; then
+        log_warn "Offline mode: skipping skills installation."
+        return 0
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        for sk in "${skill_list[@]}"; do
+            log_action "Would install skill: ${sk}"
+        done
+        return 0
+    fi
+
+    _refresh_path
+    local -a runner=()
+    if command -v bunx >/dev/null 2>&1; then
+        runner=(bunx)
+    elif command -v npx >/dev/null 2>&1; then
+        runner=(npx -y)
+    else
+        log_warn "Skipping skills: 'bunx' or 'npx' (bun/node) is required."
+        return 0
+    fi
+
+    for sk in "${skill_list[@]}"; do
+        if _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "skill: ${sk}" "${runner[@]}" skills add "$sk" -g -y; then
+            log_success "skill: ${sk}"
+        else
+            log_warn "Failed to install skill '${sk}'."
+            _FAILED_PACKAGES+=("skill:${sk}")
+            _FAILURE_REASONS["skill:${sk}"]="${_LAST_CMD_ERROR:-skills add failed}"
+        fi
+    done
 }
