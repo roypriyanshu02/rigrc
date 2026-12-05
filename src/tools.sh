@@ -258,8 +258,10 @@ _lint_manifest() {
                     [[ "$u_line" =~ ^[[:space:]]*(cmd|prep|post|[a-z]+\.(cmd|prep|post))[[:space:]]*= ]] || continue
                     while [[ "$u_line" =~ (https://[^[:space:]\"\'\;\|\&\)]+) ]]; do
                         u_url="${BASH_REMATCH[1]}"
+                        local u_prefix="${u_line%%"$u_url"*}"
                         u_line="${u_line#*"$u_url"}"
-                        [[ "$u_url" == *'$'* || "$u_url" == *'{'* ]] && continue
+                        [[ "$u_url" == *'$'* || "$u_url" == *'{'* || "$u_url" == *'%'* ]] && continue
+                        [[ "$u_prefix" =~ (^|[[:space:]\'\"])deb(-src)?[[:space:]]+(\[[^]]*\][[:space:]]+)?$ ]] && continue
                         [[ -n "${_seen_urls["$u_url"]:-}" ]] && continue
                         _seen_urls["$u_url"]=1
                         if ! curl -fsSLI --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 10 -o /dev/null "$u_url" 2>/dev/null \
