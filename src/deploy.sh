@@ -570,7 +570,10 @@ deploy_stow() {
                 ln -sfn "$file" "$dest"
             fi
         done < <(find "$DOTFILES_DIR" -type f -print0)
-        [[ "$DRY_RUN" != true ]] && log_success "Linked dotfiles directly."
+        if [[ "$DRY_RUN" != true ]]; then
+            log_success "Linked dotfiles directly."
+        fi
+        return 0
     }
 
     if command -v stow >/dev/null 2>&1; then
