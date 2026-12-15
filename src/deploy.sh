@@ -50,13 +50,21 @@ _write_file() {
     fi
 
     local rel="${dest#"$HOME/"}"
-    local stow_src="$DOTFILES_DIR/$rel"
+    while [[ "$rel" == /* ]]; do rel="${rel#/}"; done
+    dest="$HOME/$rel"
+
+    local direct_home=false write_target="$DOTFILES_DIR/$rel"
+    if [[ "$rel" == ".agents/"* ]]; then
+        direct_home=true
+        write_target="$dest"
+        _unfold_agent_symlinks
+    fi
 
     # Preserve dynamic mise tools if overwriting config.toml
-    if [[ "$rel" == ".config/mise/config.toml" ]]; then
+    if [[ "$direct_home" != true && "$rel" == ".config/mise/config.toml" ]]; then
         local existing_mise=""
-        if [[ -f "$stow_src" ]]; then
-            existing_mise="$stow_src"
+        if [[ -f "$write_target" ]]; then
+            existing_mise="$write_target"
         elif [[ -f "$dest" || -L "$dest" ]]; then
             local rdest
             rdest="$(readlink -f "$dest" 2>/dev/null || true)"
@@ -84,34 +92,51 @@ _write_file() {
         fi
     fi
 
-    # "once": create only if absent in dotfiles directory (bypassed if FORCE=true)
-    if [[ "$flags" == *once* && "$FORCE" != true && -f "$stow_src" ]]; then
+    # "once": create only if absent (bypassed if FORCE=true)
+    if [[ "$flags" == *once* && "$FORCE" != true && -f "$write_target" && ( "$direct_home" != true || ! -L "$write_target" ) ]]; then
         log_info "Already exists, skipping: ${rel}"
-    elif [[ -f "$stow_src" ]] && printf '%s' "$content" | cmp -s - "$stow_src"; then
+    elif [[ -f "$write_target" && ( "$direct_home" != true || ! -L "$write_target" ) ]] && printf '%s' "$content" | cmp -s - "$write_target"; then
         log_info "Up to date: ${rel}"
     else
-        if [[ "${SHOW_DIFF:-false}" == true && -f "$stow_src" ]]; then
-            diff -u "$stow_src" <(printf '%s' "$content") >&2 || true
+        if [[ "${SHOW_DIFF:-false}" == true && -f "$write_target" && ( "$direct_home" != true || ! -L "$write_target" ) ]]; then
+            diff -u "$write_target" <(printf '%s' "$content") >&2 || true
         fi
         if [[ "$DRY_RUN" == true ]]; then
+            if [[ "$direct_home" == true ]]; then
+                if [[ -f "$dest" && ! -L "$dest" ]]; then
+                    log_action "Would back up existing file: ${target}"
+                elif [[ -L "$dest" ]]; then
+                    log_action "Would remove obsolete symlink: ${target}"
+                fi
+            fi
             log_action "Would write template: ${target}"
         else
-            mkdir -p "$(dirname "$stow_src")"
+            if [[ "$direct_home" == true ]]; then
+                if [[ -f "$dest" && ! -L "$dest" ]]; then
+                    _backup_file "$dest" "$rel"
+                    log_action "Backed up existing file: ${target}"
+                elif [[ -L "$dest" ]]; then
+                    rm -f "$dest"
+                fi
+            fi
+            mkdir -p "$(dirname "$write_target")"
             local tmp
-            tmp="$(mktemp "${stow_src}.XXXXXX")"
+            tmp="$(mktemp "${write_target}.XXXXXX")"
             _TRACKED_TMP_FILES+=("$tmp")
             printf '%s' "$content" > "$tmp"
             chmod 644 "$tmp" 2>/dev/null || true
-            mv "$tmp" "$stow_src"
+            mv "$tmp" "$write_target"
             printf '%s%s %s\n' "${LOG_INDENT:-    }" "${CLR_MUTED}↳${RESET}" "${CLR_MUTED}${target}${RESET}" >&2
         fi
     fi
+
+    [[ "$direct_home" == true ]] && return 0
 
     # Back up and clear pre-existing regular file in $HOME before stow symlinks it
     if [[ -e "$dest" || -L "$dest" ]]; then
         local real_dest real_stow
         real_dest="$(readlink -f "$dest" 2>/dev/null || true)"
-        real_stow="$(readlink -f "$stow_src" 2>/dev/null || true)"
+        real_stow="$(readlink -f "$write_target" 2>/dev/null || true)"
         if [[ -n "$real_stow" && "$real_dest" != "$real_stow" ]]; then
             if [[ -f "$dest" && ! -L "$dest" ]]; then
                 if [[ "$DRY_RUN" == true ]]; then
@@ -193,6 +218,7 @@ _rollback_latest_backup() {
             _sudo cp -a --remove-destination "$bak_file" "$dest"
             log_success "Restored: ${dest}"
         else
+            [[ "$rel" == ".agents/"* ]] && _unfold_agent_symlinks
             mkdir -p "$(dirname "$dest")"
             [[ -L "$dest" ]] && rm -f "$dest"
             cp -a "$bak_file" "$dest"
@@ -380,24 +406,77 @@ _ensure_stow_ignore() {
         mkdir -p "$DOTFILES_DIR"
         cat << 'EOF' > "$ignore_file"
 ^\.git(/.*)?$
+^/\.agents(/.*)?$
 ^README.*$
 ^LICENSE.*$
 EOF
+    elif ! grep -Eq '^[[:space:]]*\^?/\\?\.agents' "$ignore_file" 2>/dev/null; then
+        [[ -s "$ignore_file" && -n "$(tail -c 1 "$ignore_file" 2>/dev/null)" ]] && echo "" >> "$ignore_file"
+        printf '%s\n' '^/\.agents(/.*)?$' >> "$ignore_file"
     fi
+}
+
+# Materialize legacy stowed symlinks at ~/.agents (or underneath it) pointing into $DOTFILES_DIR/.agents
+_unfold_agent_symlinks() {
+    local src_root="$DOTFILES_DIR/.agents"
+    local dst_root="$HOME/.agents"
+    local real_src_root
+    real_src_root="$(readlink -f "$src_root" 2>/dev/null || printf '%s' "$src_root")"
+
+    if [[ -L "$dst_root" ]]; then
+        local raw_dst real_dst
+        raw_dst="$(readlink "$dst_root" 2>/dev/null || true)"
+        real_dst="$(readlink -f "$dst_root" 2>/dev/null || true)"
+        if [[ "$real_dst" == "$real_src_root" || "$real_dst" == "$real_src_root/"* || "$raw_dst" == *".dotfiles/.agents"* ]]; then
+            if [[ "${DRY_RUN:-false}" == true ]]; then
+                log_action "Would convert symlinked ~/.agents into a real directory"
+                return 0
+            fi
+            rm -f "$dst_root"
+            mkdir -p "$dst_root"
+            if [[ -d "$real_dst" ]]; then
+                cp -a "$real_dst"/. "$dst_root"/ 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    [[ -d "$dst_root" ]] || return 0
+
+    local lnk raw_lnk real_lnk
+    while IFS= read -r -d '' lnk; do
+        raw_lnk="$(readlink "$lnk" 2>/dev/null || true)"
+        real_lnk="$(readlink -f "$lnk" 2>/dev/null || true)"
+        if [[ "$real_lnk" == "$real_src_root" || "$real_lnk" == "$real_src_root/"* || "$raw_lnk" == *".dotfiles/.agents"* ]]; then
+            if [[ "${DRY_RUN:-false}" == true ]]; then
+                log_action "Would materialize dotfile symlink: ~/.agents/${lnk#"$dst_root/"}"
+            elif [[ -d "$real_lnk" ]]; then
+                rm -f "$lnk"
+                mkdir -p "$lnk"
+                cp -a "$real_lnk"/. "$lnk"/ 2>/dev/null || true
+            elif [[ -f "$real_lnk" ]]; then
+                rm -f "$lnk"
+                cp -pf "$real_lnk" "$lnk"
+            else
+                rm -f "$lnk"
+            fi
+        fi
+    done < <(find "$dst_root" -type l -print0 2>/dev/null)
 }
 
 # ---------------------------------------------------------------------------
 # Stow deployment: symlink dotfile configs from $DOTFILES_DIR into $HOME
 # ---------------------------------------------------------------------------
 deploy_stow() {
-    mkdir -p "$DOTFILES_DIR"
+    [[ "$DRY_RUN" != true ]] && mkdir -p "$DOTFILES_DIR"
     _ensure_stow_ignore
+    _unfold_agent_symlinks
 
     # Clean up and back up any pre-existing unlinked regular files in $HOME before stowing
     local file dest rel real_dest real_stow
+    if [[ -d "$DOTFILES_DIR" ]]; then
     while IFS= read -r -d '' file; do
         rel="${file#"$DOTFILES_DIR/"}"
-        [[ "$rel" == ".git" || "$rel" == ".git/"* || "$rel" == ".stow-local-ignore" ]] && continue
+        [[ "$rel" == ".git" || "$rel" == ".git/"* || "$rel" == ".stow-local-ignore" || "$rel" == ".agents" || "$rel" == ".agents/"* ]] && continue
         dest="$HOME/$rel"
         if [[ -e "$dest" || -L "$dest" ]]; then
             # Merge dynamically added tools (e.g. from mise use -g) before backup and symlinking
@@ -452,8 +531,10 @@ deploy_stow() {
             fi
         fi
     done < <(find "$DOTFILES_DIR" -type f -print0)
+    fi
 
     _deploy_direct_symlinks() {
+        [[ -d "$DOTFILES_DIR" ]] || return 0
         local file dest ignore_patterns=()
         if [[ -f "$DOTFILES_DIR/.stow-local-ignore" ]]; then
             local p
@@ -467,10 +548,10 @@ deploy_stow() {
 
         while IFS= read -r -d '' file; do
             local rel="${file#"$DOTFILES_DIR/"}"
-            [[ "$rel" == ".git" || "$rel" == ".git/"* || "$rel" == ".stow-local-ignore" ]] && continue
+            [[ "$rel" == ".git" || "$rel" == ".git/"* || "$rel" == ".stow-local-ignore" || "$rel" == ".agents" || "$rel" == ".agents/"* ]] && continue
             local skip=false pat
             for pat in "${ignore_patterns[@]}"; do
-                if [[ "$rel" =~ $pat ]]; then
+                if [[ "$rel" =~ $pat || "/$rel" =~ $pat ]]; then
                     skip=true
                     break
                 fi
@@ -489,14 +570,14 @@ deploy_stow() {
                 ln -sfn "$file" "$dest"
             fi
         done < <(find "$DOTFILES_DIR" -type f -print0)
-        log_success "Linked dotfiles directly."
+        [[ "$DRY_RUN" != true ]] && log_success "Linked dotfiles directly."
     }
 
     if command -v stow >/dev/null 2>&1; then
         if [[ "$DRY_RUN" == true ]]; then
             log_action "Would link dotfiles with GNU Stow"
         else
-            if stow -R --target="$HOME" --dir="$DOTFILES_DIR" . 2>/dev/null; then
+            if stow --no-folding -R --target="$HOME" --dir="$DOTFILES_DIR" . 2>/dev/null; then
                 log_success "Linked dotfiles with GNU Stow."
             else
                 log_warn "GNU Stow encountered conflicts; falling back to direct symlinking..."
@@ -511,12 +592,15 @@ deploy_stow() {
 # Symlink ~/.agents/AGENTS.md into supported AI CLI global config paths
 _sync_agent_instructions() {
     local ag_src="$HOME/.agents/AGENTS.md"
+    local ag_pending_dry=false
     local raw_am="${_CONF_PKG_KEYS["global:agents_md"]:-}"
     if [[ -n "$raw_am" ]]; then
         raw_am="${raw_am%\"}"; raw_am="${raw_am#\"}"
         raw_am="${raw_am%\'}"; raw_am="${raw_am#\'}"
-        if [[ "$raw_am" == ~* ]]; then
-            raw_am="${raw_am/#\~/$HOME}"
+        if [[ "$raw_am" == "~" ]]; then
+            raw_am="$HOME"
+        elif [[ "$raw_am" == "~/"* ]]; then
+            raw_am="${HOME}/${raw_am#~/}"
         elif [[ "$raw_am" != /* ]]; then
             local base_dir="$PWD"
             [[ -n "${CONFIG_FILE:-}" && -f "$CONFIG_FILE" ]] && base_dir="$(cd "$(dirname "$CONFIG_FILE")" 2>/dev/null && pwd)"
@@ -524,14 +608,12 @@ _sync_agent_instructions() {
         fi
         if [[ -f "$raw_am" ]]; then
             _write_file "~/.agents/AGENTS.md" "$(cat "$raw_am")" "override"
-            if [[ "${DRY_RUN:-false}" != true && ! -e "$ag_src" && -f "$DOTFILES_DIR/.agents/AGENTS.md" ]]; then
-                mkdir -p "${ag_src%/*}" && ln -sfn "$DOTFILES_DIR/.agents/AGENTS.md" "$ag_src"
-            fi
+            [[ "${DRY_RUN:-false}" == true ]] && ag_pending_dry=true
         else
             log_warn "Configured agents_md file not found: ${raw_am}"
         fi
     fi
-    [[ -f "$ag_src" ]] || return 0
+    [[ -f "$ag_src" || "$ag_pending_dry" == true ]] || return 0
     local ag_link ag_dir
     for ag_link in \
         "$HOME/.gemini/config/AGENTS.md" \
@@ -539,13 +621,13 @@ _sync_agent_instructions() {
         "$HOME/.config/opencode/AGENTS.md" \
         "$HOME/.copilot/copilot-instructions.md"; do
         ag_dir="${ag_link%/*}"
-        [[ -e "$ag_dir" && ! -d "$ag_dir" ]] && continue
+        [[ ( -e "$ag_dir" || -L "$ag_dir" ) && ! -d "$ag_dir" ]] && continue
         [[ -e "$ag_link" && ! -L "$ag_link" ]] && continue
         if [[ ! -L "$ag_link" || "$(readlink "$ag_link" 2>/dev/null || true)" != "$ag_src" ]]; then
             if [[ "${DRY_RUN:-false}" == true ]]; then
                 log_action "Would link global agent instructions: ${ag_link}"
             else
-                mkdir -p "$ag_dir" && ln -sf "$ag_src" "$ag_link"
+                mkdir -p "$ag_dir" && ln -sfn "$ag_src" "$ag_link"
             fi
         fi
     done
