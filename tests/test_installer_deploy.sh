@@ -422,17 +422,58 @@ assert_contains "$(cat "${TEST_TMP}/skills_norun.txt")" "bunx" "_install_skills 
 unset '_CONF_PKG_KEYS[global:skills]'
 rm -f "${TEST_TMP}/skills_dry.txt" "${TEST_TMP}/skills_norun.txt"
 
-# Test agents_md config key deploys and symlinks AGENTS.md
+# Test agents_md config key writes directly to ~/.agents/AGENTS.md (not $DOTFILES_DIR) and symlinks harness targets
+reset_test_state
 printf '# Custom Agents\n' > "${TEST_TMP}/custom_agents.md"
 _CONF_PKG_KEYS["global:agents_md"]="${TEST_TMP}/custom_agents.md"
-mkdir -p "${HOME}/.codex" "${HOME}/.gemini/config"
+mkdir -p "${HOME}/.codex"
 _sync_agent_instructions
 assert_eq "# Custom Agents" "$(cat "${HOME}/.agents/AGENTS.md")" "agents_md deploys to ~/.agents/AGENTS.md"
+assert_success "agents_md deploys ~/.agents/AGENTS.md as a regular file (not symlink)" test ! -L "${HOME}/.agents/AGENTS.md"
+assert_success "agents_md does not stage into DOTFILES_DIR/.agents" test ! -e "${DOTFILES_DIR}/.agents/AGENTS.md"
 assert_eq "${HOME}/.agents/AGENTS.md" "$(readlink "${HOME}/.codex/AGENTS.md")" "agents_md links to ~/.codex/AGENTS.md"
+local_bak_before="$BACKUP_COUNT"
+_sync_agent_instructions
+assert_eq "$local_bak_before" "$BACKUP_COUNT" "agents_md re-sync is idempotent without extra backup"
 unset '_CONF_PKG_KEYS[global:agents_md]'
-rm -rf "${HOME}/.agents" "${HOME}/.codex" "${HOME}/.gemini" "${DOTFILES_DIR}/.agents" "${TEST_TMP}/custom_agents.md"
+rm -rf "${HOME}/.agents" "${HOME}/.codex" "${DOTFILES_DIR}/.agents" "${TEST_TMP}/custom_agents.md"
+
+# Test _write_file unfolds pre-existing symlinked ~/.agents without mutating DOTFILES_DIR/.agents
+reset_test_state
+mkdir -p "${DOTFILES_DIR}/.agents/skills/keep-skill"
+printf '# Old Dotfiles Agents\n' > "${DOTFILES_DIR}/.agents/AGENTS.md"
+printf '# Keep Skill\n' > "${DOTFILES_DIR}/.agents/skills/keep-skill/SKILL.md"
+ln -sfn "${DOTFILES_DIR}/.agents" "${HOME}/.agents"
+_write_file "~/.agents/AGENTS.md" "# Updated Agents" "override"
+assert_success "_write_file unfolds symlinked ~/.agents into real dir" test -d "${HOME}/.agents" -a ! -L "${HOME}/.agents"
+assert_eq "# Updated Agents" "$(cat "${HOME}/.agents/AGENTS.md")" "_write_file updates ~/.agents/AGENTS.md directly"
+assert_eq "# Old Dotfiles Agents" "$(cat "${DOTFILES_DIR}/.agents/AGENTS.md")" "_write_file does not overwrite DOTFILES_DIR/.agents/AGENTS.md"
+assert_eq "# Keep Skill" "$(cat "${HOME}/.agents/skills/keep-skill/SKILL.md")" "_unfold_agent_symlinks preserves existing skills"
+assert_success "_unfold_agent_symlinks converts skills to real files" test ! -L "${HOME}/.agents/skills/keep-skill/SKILL.md"
+_write_file "~/.agents/AGENTS.md" "# Should Skip Once" "once"
+assert_eq "# Updated Agents" "$(cat "${HOME}/.agents/AGENTS.md")" "_write_file respects once flag for ~/.agents/*"
+mkdir -p "${TEST_TMP}/dir_target"
+ln -sfn "${TEST_TMP}/dir_target" "${HOME}/.agents/AGENTS.md"
+_write_file "~/.agents/AGENTS.md" "# Replaced Symlink" "override"
+assert_success "_write_file replaces leaf dir symlink at ~/.agents/AGENTS.md" test -f "${HOME}/.agents/AGENTS.md" -a ! -L "${HOME}/.agents/AGENTS.md"
+assert_eq "# Replaced Symlink" "$(cat "${HOME}/.agents/AGENTS.md")" "_write_file writes content after replacing symlink"
+rm -rf "${HOME}/.agents" "${DOTFILES_DIR}/.agents" "${TEST_TMP}/dir_target"
+
+# Test deploy_stow ignores .agents (even with commented .stow-local-ignore) and preserves existing ~/.agents files
+reset_test_state
+mkdir -p "${DOTFILES_DIR}/.agents/skills/demo-skill" "${HOME}/.agents/skills/live-skill"
+printf '# Demo Skill\n' > "${DOTFILES_DIR}/.agents/skills/demo-skill/SKILL.md"
+printf '# Live Skill\n' > "${HOME}/.agents/skills/live-skill/SKILL.md"
+printf '# ^/\.agents(/.*)?$\n^\.agents(/.*)?$\n' > "${DOTFILES_DIR}/.stow-local-ignore"
+bak_before_stow="$BACKUP_COUNT"
+deploy_stow
+assert_success "deploy_stow does not symlink .agents from DOTFILES_DIR into HOME" test ! -e "${HOME}/.agents/skills/demo-skill/SKILL.md"
+assert_eq "# Live Skill" "$(cat "${HOME}/.agents/skills/live-skill/SKILL.md")" "deploy_stow preserves existing ~/.agents files"
+assert_eq "$bak_before_stow" "$BACKUP_COUNT" "deploy_stow does not back up existing ~/.agents files"
+rm -rf "${HOME}/.agents" "${DOTFILES_DIR}/.agents" "${DOTFILES_DIR}/.stow-local-ignore"
 
 # Test skills group manifest, skill: provider dry-run, and ~/ binaries check
+reset_test_state
 assert_success "_find_pkg_manifest finds frontend-design skill" _find_pkg_manifest "frontend-design"
 DRY_RUN=true
 _FAILED_PACKAGES=()
