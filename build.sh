@@ -36,7 +36,7 @@ echo "Building standalone script: $OUTPUT_FILE (${BUILD_VERSION})"
 echo "Bundling ${#MODULES[@]} source modules..."
 
 # 2. Prepare compressed asset payload with checksum
-TMP_PAYLOAD="$(umask 077 && mktemp)"
+TMP_PAYLOAD="$(umask 077 && mktemp "${TMPDIR:-/tmp}/rigrc_payload_XXXXXX")"
 trap 'rm -f "$TMP_PAYLOAD"' EXIT INT TERM
 
 cd "$SCRIPT_DIR"
@@ -64,10 +64,11 @@ _BUNDLE_WORKDIR=""
 _BUNDLE_EXPECTED_SHA="$PAYLOAD_SHA"
 
 _init_bundle_assets() {
-    # If running inside repo where packages/ and src/base.conf exist, use local files
+    # Use local repo files only when explicitly requested or running inside a non-tmp repo checkout
     local cur_dir
     cur_dir="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
-    if [[ -d "\$cur_dir/packages" && -f "\$cur_dir/src/base.conf" ]]; then
+    if [[ "\${RIGRC_USE_LOCAL:-false}" == true ]] || \
+       [[ -d "\$cur_dir/packages" && -f "\$cur_dir/src/base.conf" && -f "\$cur_dir/build.sh" && -d "\$cur_dir/src" && "\$cur_dir" != /tmp && "\$cur_dir" != /tmp/* && "\$cur_dir" != /var/tmp && "\$cur_dir" != /var/tmp/* ]]; then
         SCRIPT_DIR="\${SCRIPT_DIR:-\$cur_dir}"
         PACKAGES_DIR="\${PACKAGES_DIR:-\$cur_dir/packages}"
         GROUPS_CONF="\${GROUPS_CONF:-\$PACKAGES_DIR/_groups.conf}"
@@ -75,7 +76,7 @@ _init_bundle_assets() {
     fi
 
     # Extract bundled asset payload into secure temp directory
-    _BUNDLE_WORKDIR="\$(mktemp -d -t rigrc_assets_XXXXXX)"
+    _BUNDLE_WORKDIR="\$(mktemp -d "\${TMPDIR:-/tmp}/rigrc_assets_XXXXXX")"
     chmod 700 "\$_BUNDLE_WORKDIR"
 
     local payload_archive="\$_BUNDLE_WORKDIR/payload.tar.gz"
@@ -85,10 +86,20 @@ _init_bundle_assets() {
         exit 1
     }
 
-    if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
-        local actual_sha
-        read -r actual_sha _ < <(command -v sha256sum >/dev/null 2>&1 && sha256sum "\$payload_archive" || shasum -a 256 "\$payload_archive")
-        if [[ -n "\$_BUNDLE_EXPECTED_SHA" && "\$actual_sha" != "\$_BUNDLE_EXPECTED_SHA" ]]; then
+    if [[ -n "\$_BUNDLE_EXPECTED_SHA" ]]; then
+        local actual_sha=""
+        if command -v sha256sum >/dev/null 2>&1; then
+            read -r actual_sha _ < <(sha256sum "\$payload_archive")
+        elif command -v shasum >/dev/null 2>&1; then
+            read -r actual_sha _ < <(shasum -a 256 "\$payload_archive")
+        elif command -v openssl >/dev/null 2>&1; then
+            actual_sha="\$(openssl dgst -sha256 -r "\$payload_archive" 2>/dev/null | awk '{print \$1}')"
+        else
+            printf 'Error: No SHA-256 tool available to verify bundle integrity.\n' >&2
+            rm -rf "\$_BUNDLE_WORKDIR"
+            exit 1
+        fi
+        if [[ "\$actual_sha" != "\$_BUNDLE_EXPECTED_SHA" ]]; then
             printf 'Error: Checksum mismatch. The bundle payload may be corrupted.\n' >&2
             rm -rf "\$_BUNDLE_WORKDIR"
             exit 1

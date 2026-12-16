@@ -10,7 +10,7 @@ _is_file_locked() {
     # Check if file contains a numeric PID and whether that PID is alive
     if [[ -r "$f" ]]; then
         local pid_val=""
-        pid_val="$(head -n 1 "$f" 2>/dev/null || true)"
+        IFS= read -r pid_val < "$f" 2>/dev/null || true
         pid_val="${pid_val#"${pid_val%%[![:space:]]*}"}"; pid_val="${pid_val%"${pid_val##*[![:space:]]}"}"
         if [[ -n "$pid_val" && "$pid_val" =~ ^[0-9]+$ ]]; then
             if kill -0 "$pid_val" 2>/dev/null || { sudo -n true 2>/dev/null && sudo kill -0 "$pid_val" 2>/dev/null; }; then
@@ -107,25 +107,31 @@ _run_script() {
     if [[ "$VERIFY_SCRIPTS" == true || "${REVIEW_INSTALL_SCRIPTS:-false}" == true ]]; then
         log_info "Script target: $label"
         log_info "Command: $raw_cmd"
-        if [[ "$NON_INTERACTIVE" != true ]]; then
-            _ui_bell
-            local _confirm=""
-            if [[ -c /dev/tty ]]; then
-                read -r -p "Run this installation script? [y/N] " _confirm < /dev/tty || _confirm="n"
-            else
-                read -r -p "Run this installation script? [y/N] " _confirm || _confirm="n"
-            fi
-            if [[ "$_confirm" != [yY]* ]]; then
-                log_warn "Skipped $label script."
-                return 0
-            fi
+        if [[ "$NON_INTERACTIVE" == true ]]; then
+            log_error "--verify-scripts cannot be bypassed in non-interactive mode (-y)."
+            return 1
+        fi
+        _ui_bell
+        local _confirm=""
+        if [[ -c /dev/tty ]]; then
+            read -r -p "Run this installation script? [y/N] " _confirm < /dev/tty || _confirm="n"
+        else
+            read -r -p "Run this installation script? [y/N] " _confirm || _confirm="n"
+        fi
+        if [[ "$_confirm" != [yY]* ]]; then
+            log_warn "Skipped $label script."
+            return 0
         fi
     fi
     local runner=()
-    command -v timeout >/dev/null 2>&1 && runner=(timeout "${timeout_val}")
+    if command -v timeout >/dev/null 2>&1; then
+        runner=(timeout "${timeout_val}")
+    elif command -v gtimeout >/dev/null 2>&1; then
+        runner=(gtimeout "${timeout_val}")
+    fi
     local s_rc=0
     _refresh_path
-    _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "$label" "${runner[@]}" bash -c "set -o pipefail; $raw_cmd" </dev/null || s_rc=$?
+    _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "$label" ${runner[@]+"${runner[@]}"} bash -c "set -eo pipefail; $raw_cmd" </dev/null || s_rc=$?
     if [[ $s_rc -eq 124 && -z "${_LAST_CMD_ERROR:-}" ]]; then
         _LAST_CMD_ERROR="Command timed out after ${timeout_val}s"
     fi
@@ -326,36 +332,54 @@ _install_single_package() {
     _get_opt brew "$rest" >/dev/null || true; local brew_spec="$OPT_REPLY"
     _get_opt skill "$rest" >/dev/null || true; local skill_spec="$OPT_REPLY"
 
+    _validate_provider_spec() {
+        local _spec="$1" _pname="$2"
+        if [[ "$_spec" =~ [';|&`$<>'$'\n'$'\r'] ]]; then
+            log_error "Unsafe shell metacharacters in ${_pname} spec for '${pkg_id}'."
+            return 1
+        fi
+        return 0
+    }
+
     local provider="script"
     if [[ -z "$scmd" ]]; then
         if [[ -n "$mise_spec" ]]; then
             provider="mise"
+            _validate_provider_spec "$mise_spec" "$provider" || return 1
             [[ "$mise_spec" != *":"* && "$mise_spec" == *"/"* ]] && mise_spec="github:${mise_spec}"
             scmd="command -v mise >/dev/null 2>&1 && mise use -g ${mise_spec} || \"\$HOME/.local/bin/mise\" use -g ${mise_spec}"
         elif [[ -n "$uv_spec" ]]; then
             provider="uv"
+            _validate_provider_spec "$uv_spec" "$provider" || return 1
             scmd="\"${HOME}/.local/bin/uv\" tool install ${uv_spec} 2>/dev/null || uv tool install ${uv_spec}"
         elif [[ -n "$cargo_spec" ]]; then
             provider="cargo"
+            _validate_provider_spec "$cargo_spec" "$provider" || return 1
             scmd="if command -v cargo-binstall >/dev/null 2>&1; then cargo binstall --no-confirm ${cargo_spec}; else cargo install ${cargo_spec}; fi"
         elif [[ -n "$go_spec" ]]; then
             provider="go"
+            _validate_provider_spec "$go_spec" "$provider" || return 1
             [[ "$go_spec" != *"@"* ]] && go_spec="${go_spec}@latest"
             scmd="go install ${go_spec}"
         elif [[ -n "$bun_spec" ]]; then
             provider="bun"
+            _validate_provider_spec "$bun_spec" "$provider" || return 1
             scmd="bun add -g ${bun_spec}"
         elif [[ -n "$npm_spec" ]]; then
             provider="npm"
+            _validate_provider_spec "$npm_spec" "$provider" || return 1
             scmd="npm install -g ${npm_spec}"
         elif [[ -n "$flatpak_spec" ]]; then
             provider="flatpak"
+            _validate_provider_spec "$flatpak_spec" "$provider" || return 1
             scmd="flatpak install --user -y ${flatpak_spec}"
         elif [[ -n "$brew_spec" ]]; then
             provider="brew"
+            _validate_provider_spec "$brew_spec" "$provider" || return 1
             scmd="brew install ${brew_spec}"
         elif [[ -n "$skill_spec" ]]; then
             provider="skill"
+            _validate_provider_spec "$skill_spec" "$provider" || return 1
             scmd="if command -v bunx >/dev/null 2>&1; then CI=true bunx skills add ${skill_spec} -g -y </dev/null; elif command -v npx >/dev/null 2>&1; then CI=true npx -y skills add ${skill_spec} -g -y </dev/null; else echo 'skills: bunx or npx (bun/node) is required' >&2; exit 1; fi"
         fi
     fi
@@ -426,11 +450,15 @@ _install_single_package() {
                 install_success=true
             else
                 if [[ ${#install_cmd[@]} -gt 0 ]]; then
-                    _wait_for_pm_lock "$_PM"
-                    if SPINNER_INDENT="  " _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "${pkg_id} (${_PM})" "${install_cmd[@]}" "$resolved"; then
-                        install_success=true
+                    if [[ "$resolved" == -* ]]; then
+                        log_error "Invalid native package name '$resolved' for '${pkg_id}'."
                     else
-                        log_warn "Failed to install '${pkg_id}' via ${_PM}."
+                        _wait_for_pm_lock "$_PM"
+                        if SPINNER_INDENT="  " _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "${pkg_id} (${_PM})" "${install_cmd[@]}" "$resolved"; then
+                            install_success=true
+                        else
+                            log_warn "Failed to install '${pkg_id}' via ${_PM}."
+                        fi
                     fi
                 fi
             fi
@@ -458,7 +486,7 @@ _install_single_package() {
         if [[ -z "$post_cmd" ]]; then _get_opt post "$rest" >/dev/null || true; post_cmd="$OPT_REPLY"; fi
 
         local proceed_post=true
-        if [[ "$install_success" == false ]]; then
+        if [[ "$install_success" == false && "$DRY_RUN" != true ]]; then
             _FAILED_PACKAGES+=("$pkg_id")
             _FAILURE_REASONS["$pkg_id"]="${_LAST_CMD_ERROR:-Installation failed}"
             _CONF_PKG_DECLINED["$pkg_id"]=1
@@ -659,13 +687,13 @@ install_packages() {
     selected_groups_raw="$(_ui_multiselect "Select package groups" grp_ids grp_labels grp_descs grp_states grp_locks)"
     local -a active_groups=()
     read -ra active_groups <<< "$selected_groups_raw"
-    INSTALL_GROUPS=("${active_groups[@]}")
+    INSTALL_GROUPS=(${active_groups[@]+"${active_groups[@]}"})
 
     # Mark unselected groups as declined
     local ag
     for ag in "${grp_ids[@]}"; do
         local g_active=0
-        for g in "${active_groups[@]}"; do
+        for g in ${active_groups[@]+"${active_groups[@]}"}; do
             [[ "$g" == "$ag" ]] && { g_active=1; break; }
         done
         if [[ $g_active -eq 0 ]]; then
@@ -678,7 +706,7 @@ install_packages() {
 
     # 2. Iterate each selected group: Package Multi-Selector & Package-by-Package Lifecycle
     local current_group
-    for current_group in "${active_groups[@]}"; do
+    for current_group in ${active_groups[@]+"${active_groups[@]}"}; do
         [[ -z "$current_group" ]] && continue
 
         local pkg_ids=() pkg_labels=() pkg_descs=() pkg_states=() pkg_locks=()
@@ -716,7 +744,7 @@ install_packages() {
             local pid
             for pid in "${pkg_ids[@]}"; do
                 local is_chosen=0 c
-                for c in "${chosen_pkgs[@]}"; do
+                for c in ${chosen_pkgs[@]+"${chosen_pkgs[@]}"}; do
                     [[ "$c" == "$pid" ]] && { is_chosen=1; break; }
                 done
                 if [[ $is_chosen -eq 0 ]]; then
@@ -726,7 +754,7 @@ install_packages() {
 
             # Execute package-by-package lifecycle: install -> config/templates -> post hook -> next package
             local cpkg
-            for cpkg in "${chosen_pkgs[@]}"; do
+            for cpkg in ${chosen_pkgs[@]+"${chosen_pkgs[@]}"}; do
                 [[ -z "$cpkg" ]] && continue
                 local conf_file="$pdir/$current_group/$cpkg.conf"
                 [[ ! -f "$conf_file" ]] && continue
@@ -762,7 +790,7 @@ install_packages() {
         local c_pkg_ids=() c_pkg_labels=() c_pkg_descs=() c_pkg_states=() c_pkg_locks=()
         local -A c_pkg_confs=()
         local c_pkg
-        for c_pkg in "${custom_candidates[@]}"; do
+        for c_pkg in ${custom_candidates[@]+"${custom_candidates[@]}"}; do
             [[ -z "$c_pkg" ]] && continue
             local cconf=""
             cconf="$(_find_pkg_manifest "$c_pkg")" || continue
@@ -793,7 +821,7 @@ install_packages() {
             read -ra chosen_custom <<< "$chosen_custom_raw"
 
             local c_item
-            for c_item in "${chosen_custom[@]}"; do
+            for c_item in ${chosen_custom[@]+"${chosen_custom[@]}"}; do
                 [[ -z "$c_item" ]] && continue
                 local conf_file="${c_pkg_confs["$c_item"]:-}"
                 [[ -z "$conf_file" || ! -f "$conf_file" ]] && continue
