@@ -8,6 +8,20 @@ on:
         required: false
         default: 'main'
         type: string
+      draft:
+        description: 'Create as a draft release (default: false)'
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: 'Optional summary or migration note to prepend above changelog'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: release-${{ github.event.inputs.ref || 'main' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -42,6 +56,16 @@ jobs:
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "Target commit: ${FULL_SHA} (${SHORT_SHA})"
 
+      - name: Check Existing Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          short_sha="${{ steps.meta.outputs.short_sha }}"
+          if gh release view "${short_sha}" >/dev/null 2>&1; then
+            echo "❌ Release '${short_sha}' already exists. Aborting." >&2
+            exit 1
+          fi
+
       - name: Verify Test Status or Run Test Suite
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -54,9 +78,9 @@ jobs:
           # Query GitHub Actions test.yml runs for this commit
           RUNS_JSON="$(gh run list --workflow test.yml --commit "${full_sha}" --json status,conclusion,databaseId,url 2>/dev/null || echo "[]")"
 
-          run_conclusion="$(echo "$RUNS_JSON" | jq -r '.[0].conclusion // empty')"
+          run_conclusion="$(echo "$RUNS_JSON" | jq -r '[.[] | select(.status == "completed")][0].conclusion // empty')"
           run_status="$(echo "$RUNS_JSON" | jq -r '.[0].status // empty')"
-          run_url="$(echo "$RUNS_JSON" | jq -r '.[0].url // empty')"
+          run_url="$(echo "$RUNS_JSON" | jq -r '[.[] | select(.status == "completed")][0].url // empty')"
 
           if [[ "$run_conclusion" == "success" ]]; then
             echo "✅ Tests passed for commit ${short_sha} (${run_url}). Continuing release."
@@ -86,6 +110,9 @@ jobs:
 
       - name: Generate Checksums & Release Notes
         id: notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUSTOM_NOTES: ${{ github.event.inputs.notes }}
         run: |
           sha256sum rigrc.sh > rigrc.sh.sha256
           sha_val="$(awk '{print $1}' rigrc.sh.sha256)"
@@ -93,26 +120,87 @@ jobs:
           short_sha="${{ steps.meta.outputs.short_sha }}"
           full_sha="${{ steps.meta.outputs.full_sha }}"
 
+          prev_tag="$(gh release list --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)"
+          if [[ -z "$prev_tag" ]]; then
+            prev_tag="$(git describe --tags --abbrev=0 "${full_sha}^" 2>/dev/null || true)"
+          fi
+
+          if [[ -n "$prev_tag" ]]; then
+            commit_range="${prev_tag}..${full_sha}"
+            range_label="\`${prev_tag}\` → \`${short_sha}\`"
+            compare_line="**Full Changelog**: [\`${prev_tag}...${short_sha}\`](https://github.com/${{ github.repository }}/compare/${prev_tag}...${short_sha})"
+          else
+            commit_range="${full_sha}"
+            range_label="\`${short_sha}\`"
+            compare_line=""
+          fi
+
+          sec_lines="" feat_lines="" fix_lines="" perf_lines="" test_lines="" docs_lines="" other_lines=""
+          cc_re='^[a-z]+(\([^)]+\))?:[[:space:]]*(.+)$'
+          while IFS= read -r entry || [[ -n "$entry" ]]; do
+            [[ -z "$entry" ]] && continue
+            c_sha="${entry%% *}"
+            c_msg="${entry#* }"
+            c_raw="$c_msg"
+            if [[ "$c_msg" =~ $cc_re ]]; then
+              c_msg="${BASH_REMATCH[2]}"
+            fi
+            c_msg="${c_msg^}"
+            item="• ${c_msg} (\`${c_sha}\`)"
+            case "$c_raw" in
+              fix\(security\):*|security:*|security\(*) sec_lines+="${item}"$'\n' ;;
+              feat:*|feat\(*)                           feat_lines+="${item}"$'\n' ;;
+              fix:*|fix\(*)                             fix_lines+="${item}"$'\n' ;;
+              perf:*|perf\(*)                           perf_lines+="${item}"$'\n' ;;
+              test:*|test\(*|ci:*|ci\(*)                test_lines+="${item}"$'\n' ;;
+              docs:*|docs\(*|chore:*|chore\(*|refactor:*|refactor\(*|build:*|build\(*|style:*|style\(*) docs_lines+="${item}"$'\n' ;;
+              *)                                        other_lines+="${item}"$'\n' ;;
+            esac
+          done < <(git log --no-merges --pretty=format:'%h %s' ${commit_range:+"$commit_range"} -n 100)
+
+          changelog_body=""
+          [[ -n "$sec_lines" ]]   && changelog_body+=$'\n### Security\n\n'"${sec_lines}"
+          [[ -n "$feat_lines" ]]  && changelog_body+=$'\n### Features\n\n'"${feat_lines}"
+          [[ -n "$fix_lines" ]]   && changelog_body+=$'\n### Bug Fixes\n\n'"${fix_lines}"
+          [[ -n "$perf_lines" ]]  && changelog_body+=$'\n### Performance\n\n'"${perf_lines}"
+          [[ -n "$test_lines" ]]  && changelog_body+=$'\n### Tests & CI\n\n'"${test_lines}"
+          [[ -n "$docs_lines" ]]  && changelog_body+=$'\n### Docs & Maintenance\n\n'"${docs_lines}"
+          [[ -n "$other_lines" ]] && changelog_body+=$'\n### Other\n\n'"${other_lines}"
+          [[ -z "$changelog_body" ]] && changelog_body=$'\n• Maintenance release.\n'
+
+          custom_notes_block=""
+          if [[ -n "${CUSTOM_NOTES:-}" ]]; then
+            custom_notes_block="${CUSTOM_NOTES}"$'\n\n'
+          fi
+
           cat << NOTES > RELEASE_NOTES.md
-          ## 📦 Standalone Release Bundle (\`${short_sha}\`)
+          ${custom_notes_block}## What's Changed
+          ${changelog_body}
+          ${compare_line}
 
-          | Asset | SHA-256 Checksum | Size | Target Commit |
+          ## Install
+
+          Run directly:
+
+          \`\`\`bash
+          bash -c "\$(curl --proto '=https' --tlsv1.2 -fsSL https://github.com/${{ github.repository }}/releases/download/${short_sha}/rigrc.sh)"
+          \`\`\`
+
+          Or download and verify:
+
+          \`\`\`bash
+          curl --proto '=https' --tlsv1.2 -fsSL https://github.com/${{ github.repository }}/releases/download/${short_sha}/rigrc.sh -o rigrc.sh
+          curl --proto '=https' --tlsv1.2 -fsSL https://github.com/${{ github.repository }}/releases/download/${short_sha}/rigrc.sh.sha256 | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+          chmod +x rigrc.sh && ./rigrc.sh
+          \`\`\`
+
+          ## Checksums
+
+          | File | SHA-256 | Size | Commit |
           | :--- | :--- | :--- | :--- |
-          | \`rigrc.sh\` | \`${sha_val}\` | \`${bundle_size}\` | \`${full_sha}\` |
+          | \`rigrc.sh\` | \`${sha_val}\` | \`${bundle_size}\` | \`${short_sha}\` |
 
-          ### Quick Start
-
-          \`\`\`bash
-          bash -c "\$(curl -fsSL https://github.com/${{ github.repository }}/releases/download/${short_sha}/rigrc.sh)"
-          \`\`\`
-
-          ### Direct Download
-
-          \`\`\`bash
-          curl -fsSL https://github.com/${{ github.repository }}/releases/download/${short_sha}/rigrc.sh -o rigrc.sh
-          chmod +x rigrc.sh
-          ./rigrc.sh
-          \`\`\`
+          Provenance: \`gh attestation verify rigrc.sh -R ${{ github.repository }}\`
           NOTES
 
           cat << SUMMARY >> "$GITHUB_STEP_SUMMARY"
@@ -128,14 +216,17 @@ jobs:
         run: |
           short_sha="${{ steps.meta.outputs.short_sha }}"
           full_sha="${{ steps.meta.outputs.full_sha }}"
+          draft_args=()
+          [[ "${IS_DRAFT:-false}" == "true" ]] && draft_args=(--draft)
           gh release create "${short_sha}" \
+            "${draft_args[@]}" \
             --target "${full_sha}" \
             --title "${short_sha}" \
             --notes-file RELEASE_NOTES.md \
-            --generate-notes \
             rigrc.sh rigrc.sh.sha256
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_DRAFT: ${{ github.event.inputs.draft }}
 
       - name: Attest Build Provenance
         if: "!env.ACT"
