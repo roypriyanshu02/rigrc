@@ -300,5 +300,30 @@ _CONF_PKG_DELETED["demo:cmd"]=1
 _get_pkg_key "demo" "demo" "core/demo" "cmd"
 assert_eq "" "$REPLY" "_get_pkg_key honors !delete over Layer 2"
 
+# Test section header edge cases: post= with :disable, *config package names, INI headers in template
+_parse_section_header "template:~/.config/foo:once:post=cmd --flag:disable" st si sm sv
+assert_eq "once post=cmd --flag:disable" "$sm" "_parse_section_header preserves :disable inside post="
+
+_parse_section_header "package:fontconfig" st si sm sv
+assert_eq "fontconfig" "$si" "_parse_section_header preserves *config package names"
+
+cat << 'EOF' > "${TEST_TMP}/ini_tmpl.conf"
+[template:~/.config/cargo_test.toml]
+[package]
+name = "demo"
+[config]
+key = "val"
+[/template]
+EOF
+_CONF_TMPL_BUF=()
+_parse_single_conf_file "${TEST_TMP}/ini_tmpl.conf" "ini_tmpl"
+assert_contains "${_CONF_TMPL_BUF["ini_tmpl"]:-}" "[package]" "template keeps bare [package] INI section"
+assert_contains "${_CONF_TMPL_BUF["ini_tmpl"]:-}" "[config]" "template keeps bare [config] INI section"
+
+_get_opt "apt.cmd" "aptXcmd:'wrong' apt.cmd:'right'" >/dev/null || true
+assert_eq "right" "$OPT_REPLY" "_get_opt escapes regex dot in key"
+
+assert_failure "--config fails on missing explicit CONFIG_FILE" "$(cd "$TESTS_DIR/.." && pwd)/rigrc.sh" --config "${TEST_TMP}/does_not_exist.conf" --lint
+
 echo "  Section Results: ${PASSED_COUNT} passed, ${FAILED_COUNT} failed."
 [[ $FAILED_COUNT -eq 0 ]] || exit 1

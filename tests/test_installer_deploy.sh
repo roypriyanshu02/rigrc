@@ -485,5 +485,33 @@ printf '# skill\n' > "${HOME}/.agents/skills/frontend-design/SKILL.md"
 assert_success "_check_bins_scoped detects ~/ skill SKILL.md" _check_bins_scoped "~/.agents/skills/frontend-design/SKILL.md" "user"
 rm -rf "${HOME}/.agents"
 
+# Test security/portability hardening regressions
+reset_test_state
+assert_failure "_write_file rejects .. path traversal" _write_file "~/.ssh/../../etc/cron.d/pwn" "bad"
+_write_file "~/.ssh/test_priv" "secret" "override"
+_ssh_mode="$(stat -c '%a' "${DOTFILES_DIR}/.ssh/test_priv" 2>/dev/null || stat -f '%Lp' "${DOTFILES_DIR}/.ssh/test_priv" 2>/dev/null)"
+assert_eq "600" "$_ssh_mode" "_write_file sets 600 permissions on .ssh files"
+rm -rf "${DOTFILES_DIR}/.ssh"
+
+# Test _rollback_latest_backup DRY_RUN, out-of-root rejection, and file..txt support
+reset_test_state
+mkdir -p "${HOME}/.dotfiles.bak/20260101_000000"
+printf 'restored\n' > "${HOME}/.dotfiles.bak/20260101_000000/file..txt"
+DRY_RUN=true
+_rollback_latest_backup "20260101_000000"
+assert_success "DRY_RUN rollback does not create file..txt" test ! -e "${HOME}/file..txt"
+DRY_RUN=false
+assert_failure "_rollback_latest_backup rejects arbitrary directory path" _rollback_latest_backup "/tmp"
+_rollback_latest_backup "20260101_000000"
+assert_eq "restored" "$(cat "${HOME}/file..txt")" "_rollback_latest_backup restores filenames containing .."
+rm -rf "${HOME}/.dotfiles.bak" "${HOME}/file..txt"
+
+# Test _run_script fails closed when VERIFY_SCRIPTS=true and NON_INTERACTIVE=true
+reset_test_state
+VERIFY_SCRIPTS=true
+NON_INTERACTIVE=true
+assert_failure "_run_script fails closed with VERIFY_SCRIPTS=true and NON_INTERACTIVE=true" _run_script "echo should_not_run" "test"
+VERIFY_SCRIPTS=false
+
 echo "  Section Results: ${PASSED_COUNT} passed, ${FAILED_COUNT} failed."
 [[ $FAILED_COUNT -eq 0 ]] || exit 1
