@@ -131,6 +131,9 @@ _init_sys_info() {
     if [[ -z "${_SYS_OS_CACHE:-}" ]]; then
         _SYS_OS_CACHE="$(uname -s 2>/dev/null || echo "Linux")"
     fi
+    if [[ -z "${_SYS_DISTRO_CACHE:-}" ]]; then
+        _get_distro_name >/dev/null || true
+    fi
     return 0
 }
 
@@ -190,8 +193,18 @@ _check_bins_scoped() {
                 [[ -x "$udir/$b" ]] && _add_cand "$udir/$b"
             done
 
-            _resolve_mise_bin
-            [[ -n "$mise_bin" && -x "$mise_bin" ]] && _add_cand "$mise_bin"
+            # Only invoke `mise which` if no matching scoped candidate was found yet
+            local _has_scoped=false _c
+            for _c in ${candidates[@]+"${candidates[@]}"}; do
+                if [[ "$scope" == "any" ]] || _is_user_path "$_c"; then
+                    _has_scoped=true
+                    break
+                fi
+            done
+            if [[ "$_has_scoped" == false ]]; then
+                _resolve_mise_bin
+                [[ -n "$mise_bin" && -x "$mise_bin" ]] && _add_cand "$mise_bin"
+            fi
 
             local s_root
             for s_root in "${SDKMAN_DIR:-}" "${XDG_DATA_HOME:-$HOME/.local/share}/sdkman" "$HOME/.sdkman"; do
@@ -210,13 +223,13 @@ _check_bins_scoped() {
 
         if [[ "$scope" == "system" || "$scope" == "any" ]]; then
             local sdir
-            for sdir in "/usr/local/bin" "/usr/bin" "/bin" "/usr/sbin" "/sbin" "/opt/bin"; do
+            for sdir in "/opt/homebrew/bin" "/opt/homebrew/sbin" "/usr/local/bin" "/usr/bin" "/bin" "/usr/sbin" "/sbin" "/opt/bin"; do
                 [[ -x "$sdir/$b" ]] && _add_cand "$sdir/$b"
             done
         fi
 
         local found_bin="" found_path=""
-        for p in "${candidates[@]}"; do
+        for p in ${candidates[@]+"${candidates[@]}"}; do
             case "$scope" in
                 system)
                     if _is_system_path "$p"; then

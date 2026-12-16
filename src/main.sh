@@ -110,8 +110,11 @@ _parse_args() {
         case "$1" in
             -c|--config)
                 [[ $# -lt 2 ]] && { log_error "Option '$1' requires a file argument."; exit 1; }
-                CONFIG_FILE="$2"; shift 2 ;;
-            --config=*)                           CONFIG_FILE="${1#*=}"; shift ;;
+                CONFIG_FILE="$2"; shift 2
+                [[ ! -f "$CONFIG_FILE" ]] && { log_error "Config file not found: $CONFIG_FILE"; exit 1; } ;;
+            --config=*)
+                CONFIG_FILE="${1#*=}"; shift
+                [[ ! -f "$CONFIG_FILE" ]] && { log_error "Config file not found: $CONFIG_FILE"; exit 1; } ;;
             --packages-dir)
                 [[ $# -lt 2 ]] && { log_error "Option '$1' requires a directory argument."; exit 1; }
                 CUSTOM_PACKAGES_DIR="$2"; shift 2 ;;
@@ -198,7 +201,9 @@ _main() {
     _check_disk_space 500 "$HOME" || exit 1
 
     local net_status="online"
-    if ! _check_network; then
+    if [[ "$DRY_RUN" == true ]]; then
+        net_status="skipped (dry-run)"
+    elif ! _check_network; then
         net_status="offline/limited"
     fi
     printf '  %s (%s) · %s · %s · %s\n' "$distro" "$arch" "$pm" "$conds" "$net_status"
@@ -328,7 +333,7 @@ _main() {
                     }
                 }
             ' "$target_rc" > "$tmp_rc"
-            chmod 644 "$tmp_rc" 2>/dev/null || true
+            chmod 640 "$tmp_rc" 2>/dev/null || true
             mv "$tmp_rc" "$target_rc"
         fi
     fi

@@ -672,7 +672,7 @@ _run_with_spinner() {
         log_info "$label"
         local rc=0
         local cmd_log
-        cmd_log="$(mktemp "${TMPDIR:-/tmp}/dotfiles_cmd_XXXXXX.log" 2>/dev/null || mktemp)"
+        cmd_log="$(mktemp "${TMPDIR:-/tmp}/dotfiles_cmd_XXXXXX")"
         _TRACKED_TMP_FILES+=("$cmd_log")
         if [[ "${VERBOSE:-false}" == true ]]; then
             "$@" 2>&1 | tee "$cmd_log" || rc=${PIPESTATUS[0]}
@@ -690,8 +690,8 @@ _run_with_spinner() {
         fi
         rm -f "$cmd_log" 2>/dev/null || true
         local _ntf=() _tf
-        for _tf in "${_TRACKED_TMP_FILES[@]}"; do [[ "$_tf" != "$cmd_log" ]] && _ntf+=("$_tf"); done
-        _TRACKED_TMP_FILES=("${_ntf[@]}")
+        for _tf in ${_TRACKED_TMP_FILES[@]+"${_TRACKED_TMP_FILES[@]}"}; do [[ "$_tf" != "$cmd_log" ]] && _ntf+=("$_tf"); done
+        _TRACKED_TMP_FILES=(${_ntf[@]+"${_ntf[@]}"})
         return $rc
     fi
 
@@ -745,7 +745,7 @@ _run_with_spinner() {
         local frame="${spin_chars[i % num_frames]}"
         printf '\r\033[2K%s%s %s%s' "$ind" "${CLR_PRIMARY}${frame}${RESET}" "${CLR_TEXT}${display_base}${RESET}" "$elapsed_str" >&2
         i=$((i + 1))
-        sleep 0.08 2>/dev/null || sleep 1
+        sleep 0.15 2>/dev/null || sleep 1
     done
 
     local rc=0
@@ -753,10 +753,10 @@ _run_with_spinner() {
 
     # Remove pid from _TRACKED_CHILD_PIDS
     local new_cpids=() cp
-    for cp in "${_TRACKED_CHILD_PIDS[@]}"; do
+    for cp in ${_TRACKED_CHILD_PIDS[@]+"${_TRACKED_CHILD_PIDS[@]}"}; do
         [[ "$cp" != "$pid" ]] && new_cpids+=("$cp")
     done
-    _TRACKED_CHILD_PIDS=("${new_cpids[@]}")
+    _TRACKED_CHILD_PIDS=(${new_cpids[@]+"${new_cpids[@]}"})
 
     local total_time=$(( SECONDS - start_time ))
     printf '\033[?25h' >&2

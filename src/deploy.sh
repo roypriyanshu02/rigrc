@@ -3,13 +3,95 @@
 #  DEPLOYMENT MODULES (Atomic Writes, Templates, Stow, Rollback)
 # =============================================================================
 
+# Portable canonical path resolver (GNU realpath / readlink -f / POSIX fallback)
+_realpath() {
+    local p="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath "$p" 2>/dev/null && return 0
+    fi
+    if readlink -f "$p" >/dev/null 2>&1; then
+        readlink -f "$p" 2>/dev/null && return 0
+    fi
+    if [[ -L "$p" ]]; then
+        local dir base target
+        dir="${p%/*}"; [[ "$dir" == "$p" ]] && dir="."
+        base="${p##*/}"
+        target="$(readlink "$p" 2>/dev/null || true)"
+        if [[ -n "$target" ]]; then
+            [[ "$target" != /* ]] && target="$dir/$target"
+            _realpath "$target" && return 0
+        fi
+    fi
+    if [[ -d "$p" ]]; then
+        (cd "$p" 2>/dev/null && pwd -P) && return 0
+    elif [[ -e "$p" ]]; then
+        local d="${p%/*}"; [[ "$d" == "$p" ]] && d="."
+        local b="${p##*/}"
+        (cd "$d" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$b") && return 0
+    fi
+    return 1
+}
+
+# Merge [tools] entries from an existing mise config into $content (in-memory)
+_merge_mise_tools_into_content() {
+    local existing_mise="$1" content="$2"
+    if [[ -n "$existing_mise" && -f "$existing_mise" ]] && grep -q "^\[tools\]" "$existing_mise"; then
+        local tools_block
+        tools_block="$(awk '/^\[tools(\..*)?\]/{flag=1; next} /^\[/{flag=0} flag && NF && !/^[[:space:]]*#/{print}' "$existing_mise")"
+        if [[ -n "$tools_block" ]]; then
+            if printf '%s' "$content" | grep -q "^\[tools\]"; then
+                content="$(TOOLS_BLOCK="$tools_block" awk '
+                    BEGIN {
+                        n = split(ENVIRON["TOOLS_BLOCK"], tlines, "\n")
+                    }
+                    {
+                        lines[NR] = $0
+                        line = $0
+                        sub(/^[[:space:]]+/, "", line)
+                        if (match(line, /^[^[:space:]=]+[[:space:]]*=/)) {
+                            k = line
+                            sub(/[[:space:]]*=.*$/, "", k)
+                            existing[k] = 1
+                        }
+                    }
+                    END {
+                        for (i = 1; i <= NR; i++) {
+                            print lines[i]
+                            if (lines[i] ~ /^\[tools\]/) {
+                                for (j = 1; j <= n; j++) {
+                                    tl = tlines[j]
+                                    if (tl == "") continue
+                                    tk = tl
+                                    sub(/=.*/, "", tk)
+                                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", tk)
+                                    if (tk != "" && !(tk in existing)) {
+                                        print tl
+                                        existing[tk] = 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ' <<< "$content")"$'\n'
+            else
+                content="${content%$'\n'}"$'\n\n[tools]\n'"${tools_block}"$'\n'
+            fi
+        fi
+    fi
+    printf '%s' "$content"
+}
+
 # ---------------------------------------------------------------------------
 # Atomic File Writer & Backup Manager
 # ---------------------------------------------------------------------------
 _backup_file() {
     local dest="$1" rel="$2"
     _get_backup_dir
-    mkdir -p "$BACKUP_DIR/$(dirname "$rel")"
+    if [[ "$rel" == */* ]]; then
+        mkdir -p "$BACKUP_DIR/${rel%/*}"
+    else
+        mkdir -p "$BACKUP_DIR"
+    fi
     mv "$dest" "$BACKUP_DIR/$rel"
     BACKUP_COUNT=$((BACKUP_COUNT + 1))
 }
@@ -17,6 +99,11 @@ _backup_file() {
 _write_file() {
     local target="$1" content="$2" flags="${3:-}"
     local dest="${target/#\~/$HOME}"
+
+    if [[ "$dest" =~ (^|/)\.\.(/|$) ]]; then
+        log_error "Refusing path traversal in target: ${target}"
+        return 1
+    fi
 
     # Ensure single trailing newline if missing while preserving template formatting
     if [[ -n "$content" && "$content" != *$'\n' ]]; then
@@ -40,9 +127,8 @@ _write_file() {
             tmp="$(mktemp "${TMPDIR:-/tmp}/dotfiles_sys_XXXXXX")"
             _TRACKED_TMP_FILES+=("$tmp")
             printf '%s' "$content" > "$tmp"
-            _sudo mkdir -p "$(dirname "$dest")"
-            _sudo cp "$tmp" "$dest"
-            _sudo chmod 644 "$dest"
+            _sudo mkdir -p "${dest%/*}"
+            _sudo install -m 644 "$tmp" "$dest"
             rm -f "$tmp"
             log_success "Wrote system file: ${dest}"
         fi
@@ -67,28 +153,12 @@ _write_file() {
             existing_mise="$write_target"
         elif [[ -f "$dest" || -L "$dest" ]]; then
             local rdest
-            rdest="$(readlink -f "$dest" 2>/dev/null || true)"
+            rdest="$(_realpath "$dest" || true)"
             [[ -n "$rdest" && -f "$rdest" ]] && existing_mise="$rdest"
         fi
-        if [[ -n "$existing_mise" ]] && grep -q "^\[tools\]" "$existing_mise"; then
-            local tools_block
-            tools_block="$(awk '/^\[tools(\..*)?\]/{flag=1; next} /^\[/{flag=0} flag && NF && !/^[[:space:]]*#/{print}' "$existing_mise")"
-            if [[ -n "$tools_block" ]]; then
-                if printf '%s' "$content" | grep -q "^\[tools\]"; then
-                    local tool_line
-                    while IFS= read -r tool_line; do
-                        [[ -z "$tool_line" ]] && continue
-                        local tkey="${tool_line%%=*}"
-                        tkey="${tkey#"${tkey%%[![:space:]]*}"}"
-                        tkey="${tkey%"${tkey##*[![:space:]]}"}"
-                        if [[ -n "$tkey" ]] && ! printf '%s' "$content" | awk -v k="$tkey" 'BEGIN{f=0} {line=$0; sub(/^[[:space:]]+/, "", line); if (index(line, k) == 1) { rest=substr(line, length(k)+1); if (rest ~ /^[[:space:]]*=/) { f=1; exit } }} END{exit !f}'; then
-                            content="$(LINE="$tool_line" awk '/^\[tools\]/{print; print ENVIRON["LINE"]; next} {print}' <<< "$content")"$'\n'
-                        fi
-                    done <<< "$tools_block"
-                else
-                    content="${content%$'\n'}"$'\n\n[tools]\n'"${tools_block}"$'\n'
-                fi
-            fi
+        if [[ -n "$existing_mise" ]]; then
+            content="$(_merge_mise_tools_into_content "$existing_mise" "$content")"
+            [[ -n "$content" && "$content" != *$'\n' ]] && content+=$'\n'
         fi
     fi
 
@@ -124,7 +194,14 @@ _write_file() {
             tmp="$(mktemp "${write_target}.XXXXXX")"
             _TRACKED_TMP_FILES+=("$tmp")
             printf '%s' "$content" > "$tmp"
-            chmod 644 "$tmp" 2>/dev/null || true
+            case "$rel" in
+                .ssh/*|.gnupg/*|.docker/*|.cloudflared/*)
+                    chmod 600 "$tmp" 2>/dev/null || true
+                    ;;
+                *)
+                    chmod 640 "$tmp" 2>/dev/null || true
+                    ;;
+            esac
             mv "$tmp" "$write_target"
             printf '%s%s %s\n' "${LOG_INDENT:-    }" "${CLR_MUTED}↳${RESET}" "${CLR_MUTED}${target}${RESET}" >&2
         fi
@@ -133,24 +210,22 @@ _write_file() {
     [[ "$direct_home" == true ]] && return 0
 
     # Back up and clear pre-existing regular file in $HOME before stow symlinks it
-    if [[ -e "$dest" || -L "$dest" ]]; then
+    if [[ -f "$dest" && ! -L "$dest" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            log_action "Would back up existing file: ${target}"
+        else
+            _backup_file "$dest" "$rel"
+            log_action "Backed up existing file: ${target}"
+        fi
+    elif [[ -L "$dest" ]]; then
         local real_dest real_stow
-        real_dest="$(readlink -f "$dest" 2>/dev/null || true)"
-        real_stow="$(readlink -f "$write_target" 2>/dev/null || true)"
+        real_dest="$(_realpath "$dest" || true)"
+        real_stow="$(_realpath "$write_target" || true)"
         if [[ -n "$real_stow" && "$real_dest" != "$real_stow" ]]; then
-            if [[ -f "$dest" && ! -L "$dest" ]]; then
-                if [[ "$DRY_RUN" == true ]]; then
-                    log_action "Would back up existing file: ${target}"
-                else
-                    _backup_file "$dest" "$rel"
-                    log_action "Backed up existing file: ${target}"
-                fi
-            elif [[ -L "$dest" ]]; then
-                if [[ "$DRY_RUN" == true ]]; then
-                    log_action "Would remove obsolete symlink: ${target}"
-                else
-                    rm -f "$dest"
-                fi
+            if [[ "$DRY_RUN" == true ]]; then
+                log_action "Would remove obsolete symlink: ${target}"
+            else
+                rm -f "$dest"
             fi
         fi
     fi
@@ -180,12 +255,10 @@ _rollback_latest_backup() {
 
     local chosen_bak=""
     if [[ -n "$target_snap" ]]; then
-        if [[ -d "$bak_root/$target_snap" ]]; then
+        if [[ "$target_snap" != */* && "$target_snap" != *".."* && -d "$bak_root/$target_snap" ]]; then
             chosen_bak="$bak_root/$target_snap"
-        elif [[ -d "$target_snap" ]]; then
-            chosen_bak="$target_snap"
         else
-            log_error "Specified snapshot '$target_snap' does not exist."
+            log_error "Specified snapshot '$target_snap' does not exist in ${bak_root}."
             return 1
         fi
     elif [[ ${#snapshots[@]} -eq 1 || "${NON_INTERACTIVE:-false}" == true || ! -t 0 ]]; then
@@ -194,35 +267,44 @@ _rollback_latest_backup() {
         local snap_names=()
         local s
         for s in "${snapshots[@]}"; do
-            snap_names+=("$(basename "$s")")
+            snap_names+=("${s##*/}")
         done
         local sel
         sel="$(_ui_select "Select backup snapshot to restore:" "${snap_names[@]}")"
         chosen_bak="$bak_root/$sel"
     fi
 
-    log_info "Rolling back from snapshot: $(basename "$chosen_bak")"
+    log_info "Rolling back from snapshot: ${chosen_bak##*/}"
     local restored_count=0
     local bak_file
     while IFS= read -r -d '' bak_file; do
         local rel="${bak_file#"$chosen_bak/"}"
         [[ "$rel" == ".backup_manifest.json" ]] && continue
-        if [[ "$rel" == *".."* || "$rel" == /* ]]; then
+        if [[ "$rel" =~ (^|/)\.\.(/|$) || "$rel" == /* ]]; then
             log_warn "Skipping invalid snapshot file path: ${rel}"
             continue
         fi
         local dest="$HOME/$rel"
         if [[ "$rel" == etc/* ]]; then
             dest="/$rel"
-            _sudo mkdir -p "$(dirname "$dest")"
-            _sudo cp -a --remove-destination "$bak_file" "$dest"
-            log_success "Restored: ${dest}"
+            if [[ "$DRY_RUN" == true ]]; then
+                log_action "Would restore: ${dest}"
+            else
+                _sudo mkdir -p "${dest%/*}"
+                [[ -L "$dest" ]] && _sudo rm -f "$dest"
+                _sudo cp -a "$bak_file" "$dest"
+                log_success "Restored: ${dest}"
+            fi
         else
-            [[ "$rel" == ".agents/"* ]] && _unfold_agent_symlinks
-            mkdir -p "$(dirname "$dest")"
-            [[ -L "$dest" ]] && rm -f "$dest"
-            cp -a "$bak_file" "$dest"
-            log_success "Restored: ~/${rel}"
+            if [[ "$DRY_RUN" == true ]]; then
+                log_action "Would restore: ~/${rel}"
+            else
+                [[ "$rel" == ".agents/"* ]] && _unfold_agent_symlinks
+                mkdir -p "${dest%/*}"
+                [[ -L "$dest" ]] && rm -f "$dest"
+                cp -a "$bak_file" "$dest"
+                log_success "Restored: ~/${rel}"
+            fi
         fi
         restored_count=$((restored_count + 1))
     done < <(find "$chosen_bak" -type f -print0)
@@ -231,7 +313,11 @@ _rollback_latest_backup() {
         log_warn "Backup snapshot was empty."
         return 0
     fi
-    log_success "Rollback complete. Restored ${restored_count} file(s) from $(basename "$chosen_bak")."
+    if [[ "$DRY_RUN" == true ]]; then
+        log_action "Dry-run rollback: would restore ${restored_count} file(s) from ${chosen_bak##*/}."
+    else
+        log_success "Rollback complete. Restored ${restored_count} file(s) from ${chosen_bak##*/}."
+    fi
     return 0
 }
 
@@ -326,8 +412,7 @@ deploy_package_templates() {
 
         local pkg_name="${conf_file##*/}"; pkg_name="${pkg_name%.conf}"
         local var_name="TEMPLATE_OVERRIDE_${pkg_name^^}"
-        var_name="${var_name//-/_}"
-        var_name="${var_name//./_}"
+        var_name="${var_name//[^A-Z0-9_]/_}"
         local override_content="${!var_name:-}"
         [[ -n "$override_content" ]] && content="$override_content"
 
@@ -482,46 +567,31 @@ deploy_stow() {
             # Merge dynamically added tools (e.g. from mise use -g) before backup and symlinking
             if [[ "$DRY_RUN" != true && "$rel" == ".config/mise/config.toml" && -f "$file" ]]; then
                 local target_file="$dest"
-                [[ -L "$dest" ]] && target_file="$(readlink -f "$dest" 2>/dev/null || true)"
+                [[ -L "$dest" ]] && target_file="$(_realpath "$dest" || true)"
                 if [[ -n "$target_file" && -f "$target_file" && "$target_file" != "$file" ]]; then
-                    if grep -q "^\[tools\]" "$target_file"; then
-                        local tools_block
-                        tools_block="$(awk '/^\[tools(\..*)?\]/{flag=1; next} /^\[/{flag=0} flag && NF && !/^[[:space:]]*#/{print}' "$target_file")"
-                        if [[ -n "$tools_block" ]]; then
-                            if grep -q "^\[tools\]" "$file"; then
-                                local tool_line
-                                while IFS= read -r tool_line; do
-                                    [[ -z "$tool_line" ]] && continue
-                                    local tkey="${tool_line%%=*}"
-                                    tkey="${tkey#"${tkey%%[![:space:]]*}"}"
-                                    tkey="${tkey%"${tkey##*[![:space:]]}"}"
-                                    if [[ -n "$tkey" ]] && ! awk -v k="$tkey" 'BEGIN{f=0} {line=$0; sub(/^[[:space:]]+/, "", line); if (index(line, k) == 1) { rest=substr(line, length(k)+1); if (rest ~ /^[[:space:]]*=/) { f=1; exit } }} END{exit !f}' "$file"; then
-                                        local _mtmp
-                                        _mtmp="$(mktemp "${file}.XXXXXX")"
-                                        _TRACKED_TMP_FILES+=("$_mtmp")
-                                        LINE="$tool_line" awk '/^\[tools\]/{print; print ENVIRON["LINE"]; next} {print}' "$file" > "$_mtmp" && mv "$_mtmp" "$file"
-                                    fi
-                                done <<< "$tools_block"
-                            else
-                                [[ -s "$file" && -n "$(tail -c 1 "$file" 2>/dev/null)" ]] && echo "" >> "$file"
-                                printf '[tools]\n%s\n' "$tools_block" >> "$file"
-                            fi
-                        fi
+                    local existing_file_content merged_file_content
+                    existing_file_content="$(<"$file")"
+                    merged_file_content="$(_merge_mise_tools_into_content "$target_file" "$existing_file_content")"
+                    if [[ "$merged_file_content" != "$existing_file_content" ]]; then
+                        local _mtmp
+                        _mtmp="$(mktemp "${file}.XXXXXX")"
+                        _TRACKED_TMP_FILES+=("$_mtmp")
+                        printf '%s\n' "${merged_file_content%$'\n'}" > "$_mtmp" && mv "$_mtmp" "$file"
                     fi
                 fi
             fi
 
-            real_dest="$(readlink -f "$dest" 2>/dev/null || true)"
-            real_stow="$(readlink -f "$file" 2>/dev/null || true)"
-            if [[ -n "$real_stow" && "$real_dest" != "$real_stow" ]]; then
-                if [[ -f "$dest" && ! -L "$dest" ]]; then
-                    if [[ "$DRY_RUN" == true ]]; then
-                        log_action "Would back up existing file before stow: ${rel}"
-                    else
-                        _backup_file "$dest" "$rel"
-                        log_action "Backed up existing file before stow: ${rel}"
-                    fi
-                elif [[ -L "$dest" ]]; then
+            if [[ -f "$dest" && ! -L "$dest" ]]; then
+                if [[ "$DRY_RUN" == true ]]; then
+                    log_action "Would back up existing file before stow: ${rel}"
+                else
+                    _backup_file "$dest" "$rel"
+                    log_action "Backed up existing file before stow: ${rel}"
+                fi
+            elif [[ -L "$dest" ]]; then
+                real_dest="$(_realpath "$dest" || true)"
+                real_stow="$(_realpath "$file" || true)"
+                if [[ -n "$real_stow" && "$real_dest" != "$real_stow" ]]; then
                     if [[ "$DRY_RUN" == true ]]; then
                         log_action "Would remove obsolete symlink before stow: ${rel}"
                     else
@@ -550,7 +620,7 @@ deploy_stow() {
             local rel="${file#"$DOTFILES_DIR/"}"
             [[ "$rel" == ".git" || "$rel" == ".git/"* || "$rel" == ".stow-local-ignore" || "$rel" == ".agents" || "$rel" == ".agents/"* ]] && continue
             local skip=false pat
-            for pat in "${ignore_patterns[@]}"; do
+            for pat in ${ignore_patterns[@]+"${ignore_patterns[@]}"}; do
                 if [[ "$rel" =~ $pat || "/$rel" =~ $pat ]]; then
                     skip=true
                     break

@@ -177,10 +177,18 @@ _get_group_meta() {
 
 _get_group_packages() {
     local gname="$1"
-    local pkgs_str="$(_get_group_meta "$gname" "packages")"
+    local pkgs_str="${_GROUP_PACKAGES_MAP["$gname"]:-}"
+    if [[ -z "$pkgs_str" ]]; then
+        _preload_groups_conf
+        pkgs_str="${_GROUP_PACKAGES_MAP["$gname"]:-}"
+    fi
     if [[ -n "$pkgs_str" ]]; then
+        local -a _gp_arr=()
         local p
-        for p in ${pkgs_str//,/ }; do
+        IFS=',' read -ra _gp_arr <<< "$pkgs_str"
+        for p in "${_gp_arr[@]}"; do
+            p="${p#"${p%%[![:space:]]*}"}"
+            p="${p%"${p##*[![:space:]]}"}"
             [[ -n "$p" ]] && printf '%s\n' "$p"
         done
     else
@@ -301,10 +309,21 @@ _parse_section_header() {
         if [[ "$_psh_tflags" == "$_psh_rest" ]]; then
             _psh_tflags="append"
         else
+            local _post_tail=""
+            if [[ "$_psh_tflags" == *":post="* ]]; then
+                _post_tail="post=${_psh_tflags#*:post=}"
+                _psh_tflags="${_psh_tflags%%:post=*}"
+            elif [[ "$_psh_tflags" == "post="* ]]; then
+                _post_tail="$_psh_tflags"
+                _psh_tflags=""
+            fi
             local _f_kw
-            for _f_kw in once override disable append "cond:" "cond=" "post="; do
+            for _f_kw in once override disable append "cond:" "cond="; do
                 _psh_tflags="${_psh_tflags//:${_f_kw}/ ${_f_kw}}"
             done
+            if [[ -n "$_post_tail" ]]; then
+                _psh_tflags="${_psh_tflags:+${_psh_tflags} }${_post_tail}"
+            fi
         fi
         _out_type="template" _out_ident="$_psh_tident" _out_mod="$_psh_tflags" _out_valid=0
         return 0
@@ -332,9 +351,6 @@ _parse_section_header() {
 
     _psh_ident="${_psh_ident%.conf}"
     _psh_ident="${_psh_ident#.}"
-    if [[ "$_psh_ident" == *config && "$_psh_ident" != "config" && "$_psh_ident" != */* && "$_psh_ident" != *"-"* ]]; then
-        _psh_ident="${_psh_ident%config}"
-    fi
 
     _out_type="$_psh_stype" _out_ident="$_psh_ident" _out_mod="$_psh_mod" _out_valid="$_psh_valid"
 }
@@ -407,6 +423,11 @@ _parse_single_conf_file() {
 
         if [[ "$line" =~ ^\[(.*)\]$ ]]; then
             local header="${BASH_REMATCH[1]}"
+            # Inside an active [template:...], bare [config]/[package]/[group] are likely INI/TOML sections
+            if [[ "$in_tmpl" == true && ( "$header" == "config" || "$header" == "package" || "$header" == "group" ) ]]; then
+                cur_tmpl_buf+="${raw_line}"$'\n'
+                continue
+            fi
             local sec_type="" sec_ident="" sec_mod="" is_valid=0
             _parse_section_header "$header" sec_type sec_ident sec_mod is_valid
 
@@ -507,107 +528,112 @@ _parse_single_conf_file() {
     _flush_tmpl
 }
 
+_finalize_single_conf_cache() {
+    local conf_file="$1"
+    [[ ! -f "$conf_file" || "${conf_file##*/}" == _* ]] && return 0
+    local pkg group target_key
+    pkg="${conf_file##*/}"; pkg="${pkg%.conf}"
+    group="${conf_file%/*}"; group="${group##*/}"
+    target_key="${group}/${pkg}"
+
+    _get_pk() {
+        local _k="$1" _def="${2:-}"
+        if [[ "${_CONF_PKG_DELETED["${pkg}:${_k}"]:-0}" -eq 1 || "${_CONF_PKG_DELETED["${target_key}:${_k}"]:-0}" -eq 1 ]]; then
+            REPLY=""
+            return 0
+        fi
+        if [[ "${_CONF_PKG_OVERRIDDEN["$pkg"]:-0}" -eq 1 ]]; then
+            REPLY="${_CONF_PKG_KEYS["${pkg}:${_k}"]:-$_def}"
+        else
+            REPLY="${_CONF_PKG_KEYS["${pkg}:${_k}"]:-${_CONF_PKG_KEYS["${target_key}:${_k}"]:-$_def}}"
+        fi
+    }
+
+    _get_pk "name" "$pkg"; local p_name="$REPLY"
+    _get_pk "binaries"; local p_bin="$REPLY"
+    [[ -z "$p_bin" ]] && { _get_pk "bin" "$pkg"; p_bin="$REPLY"; }
+    _get_pk "description"; local p_desc="$REPLY"
+    [[ -z "$p_desc" ]] && { _get_pk "desc"; p_desc="$REPLY"; }
+    _get_pk "system"; local p_scope="$REPLY"
+    [[ -z "$p_scope" ]] && { _get_pk "scope" "system"; p_scope="$REPLY"; }
+
+    local inst_specs="" pm tool
+    for pm in apt dnf pacman apk; do
+        _get_pk "$pm"; local val="$REPLY"
+        [[ -n "$val" ]] && inst_specs+="${pm}:\"${val}\" "
+    done
+    for tool in mise uv cargo go bun npm flatpak brew skill cmd; do
+        _get_pk "$tool"; local spec="$REPLY"
+        [[ -n "$spec" ]] && inst_specs+="${tool}:\"${spec}\" "
+    done
+    _get_pk "install"; local p_install="$REPLY"
+    [[ -n "$p_install" ]] && inst_specs+="${p_install} "
+
+    _get_pk "cond"; local cond_val="$REPLY"
+    _get_pk "alt"; local alt_val="$REPLY"
+    _get_pk "needs"; local needs_val="$REPLY"
+    _get_pk "optional"; local opt_val="$REPLY"
+    _get_pk "recommended"; local rec_val="$REPLY"
+    [[ -z "$rec_val" ]] && { _get_pk "rec"; rec_val="$REPLY"; }
+    _get_pk "disabled"; local dis_val="$REPLY"
+    _get_pk "options"; local p_opts="$REPLY"
+
+    local opt_specs=""
+    [[ -n "$cond_val" ]] && opt_specs+="cond:\"${cond_val}\" "
+    [[ -n "$alt_val" ]] && opt_specs+="alt:\"${alt_val}\" "
+    [[ -n "$needs_val" ]] && opt_specs+="needs:\"${needs_val}\" "
+    [[ "$opt_val" == true ]] && opt_specs+="optional:true "
+    if [[ "$rec_val" == true ]]; then
+        opt_specs+="recommended:true "
+    elif [[ -n "$rec_val" && "$rec_val" != false ]]; then
+        if _eval_cond "$rec_val"; then
+            opt_specs+="recommended:true "
+        fi
+    fi
+    [[ "$dis_val" == true || "${_CONF_PKG_DISABLED["$pkg"]:-0}" -eq 1 || "${_CONF_PKG_DISABLED["$target_key"]:-0}" -eq 1 ]] && opt_specs+="disabled:true "
+    [[ -n "$p_opts" ]] && opt_specs+="${p_opts} "
+
+    _CONF_PKG_NAME["$conf_file"]="$p_name"
+    _CONF_PKG_BIN["$conf_file"]="$p_bin"
+    _CONF_PKG_DESC["$conf_file"]="$p_desc"
+    _CONF_PKG_SCOPE["$conf_file"]="$p_scope"
+
+    inst_specs="${inst_specs#"${inst_specs%%[![:space:]]*}"}"
+    inst_specs="${inst_specs%"${inst_specs##*[![:space:]]}"}"
+    _CONF_PKG_INSTALL["$conf_file"]="$inst_specs"
+
+    opt_specs="${opt_specs#"${opt_specs%%[![:space:]]*}"}"
+    opt_specs="${opt_specs%"${opt_specs##*[![:space:]]}"}"
+    _CONF_PKG_OPTS["$conf_file"]="$opt_specs"
+
+    if [[ "${_CONF_BASHRC_DIS["$pkg"]:-${_CONF_BASHRC_DIS["$target_key"]:-0}}" -ne 1 ]]; then
+        if [[ "${_CONF_BASHRC_MOD["$pkg"]:-}" == "override" ]]; then
+            _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$pkg"]:-}"
+        elif [[ -n "${_CONF_BASHRC_BUF["$pkg"]:-}" && "${_CONF_BASHRC_BUF["$pkg"]:-}" != "${_CONF_BASHRC_BUF["$target_key"]:-}" ]]; then
+            _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$target_key"]:-}${_CONF_BASHRC_BUF["$pkg"]}"
+        else
+            _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$target_key"]:-}"
+        fi
+    else
+        _CONF_BASHRC["$conf_file"]=""
+    fi
+
+    if [[ "${_CONF_TMPL_DIS["$pkg"]:-${_CONF_TMPL_DIS["$target_key"]:-0}}" -ne 1 ]]; then
+        _CONF_TEMPLATES["$conf_file"]="${_CONF_TMPL_BUF["$pkg"]:-${_CONF_TMPL_BUF["$target_key"]:-}}"
+    else
+        _CONF_TEMPLATES["$conf_file"]=""
+    fi
+
+    _CONF_PARSED["$conf_file"]=1
+}
+
 _finalize_conf_caches() {
     local pdir="$1"
     [[ ! -d "$pdir" ]] && return 0
 
     local conf_file
     for conf_file in "$pdir"/*.conf "$pdir"/*/*.conf; do
-        [[ ! -f "$conf_file" || "${conf_file##*/}" == _* ]] && continue
-        local pkg group target_key
-        pkg="${conf_file##*/}"; pkg="${pkg%.conf}"
-        group="${conf_file%/*}"; group="${group##*/}"
-        target_key="${group}/${pkg}"
-
-        _get_pk() {
-            local _k="$1" _def="${2:-}"
-            if [[ "${_CONF_PKG_DELETED["${pkg}:${_k}"]:-0}" -eq 1 || "${_CONF_PKG_DELETED["${target_key}:${_k}"]:-0}" -eq 1 ]]; then
-                REPLY=""
-                return 0
-            fi
-            if [[ "${_CONF_PKG_OVERRIDDEN["$pkg"]:-0}" -eq 1 ]]; then
-                REPLY="${_CONF_PKG_KEYS["${pkg}:${_k}"]:-$_def}"
-            else
-                REPLY="${_CONF_PKG_KEYS["${pkg}:${_k}"]:-${_CONF_PKG_KEYS["${target_key}:${_k}"]:-$_def}}"
-            fi
-        }
-
-        _get_pk "name" "$pkg"; local p_name="$REPLY"
-        _get_pk "binaries"; local p_bin="$REPLY"
-        [[ -z "$p_bin" ]] && { _get_pk "bin" "$pkg"; p_bin="$REPLY"; }
-        _get_pk "description"; local p_desc="$REPLY"
-        [[ -z "$p_desc" ]] && { _get_pk "desc"; p_desc="$REPLY"; }
-        _get_pk "system"; local p_scope="$REPLY"
-        [[ -z "$p_scope" ]] && { _get_pk "scope" "system"; p_scope="$REPLY"; }
-
-        local inst_specs="" pm tool
-        for pm in apt dnf pacman apk; do
-            _get_pk "$pm"; local val="$REPLY"
-            [[ -n "$val" ]] && inst_specs+="${pm}:\"${val}\" "
-        done
-        for tool in mise uv cargo go bun npm flatpak brew skill cmd; do
-            _get_pk "$tool"; local spec="$REPLY"
-            [[ -n "$spec" ]] && inst_specs+="${tool}:\"${spec}\" "
-        done
-        _get_pk "install"; local p_install="$REPLY"
-        [[ -n "$p_install" ]] && inst_specs+="${p_install} "
-
-        _get_pk "cond"; local cond_val="$REPLY"
-        _get_pk "alt"; local alt_val="$REPLY"
-        _get_pk "needs"; local needs_val="$REPLY"
-        _get_pk "optional"; local opt_val="$REPLY"
-        _get_pk "recommended"; local rec_val="$REPLY"
-        [[ -z "$rec_val" ]] && { _get_pk "rec"; rec_val="$REPLY"; }
-        _get_pk "disabled"; local dis_val="$REPLY"
-        _get_pk "options"; local p_opts="$REPLY"
-
-        local opt_specs=""
-        [[ -n "$cond_val" ]] && opt_specs+="cond:\"${cond_val}\" "
-        [[ -n "$alt_val" ]] && opt_specs+="alt:\"${alt_val}\" "
-        [[ -n "$needs_val" ]] && opt_specs+="needs:\"${needs_val}\" "
-        [[ "$opt_val" == true ]] && opt_specs+="optional:true "
-        if [[ "$rec_val" == true ]]; then
-            opt_specs+="recommended:true "
-        elif [[ -n "$rec_val" && "$rec_val" != false ]]; then
-            if _eval_cond "$rec_val"; then
-                opt_specs+="recommended:true "
-            fi
-        fi
-        [[ "$dis_val" == true || "${_CONF_PKG_DISABLED["$pkg"]:-0}" -eq 1 || "${_CONF_PKG_DISABLED["$target_key"]:-0}" -eq 1 ]] && opt_specs+="disabled:true "
-        [[ -n "$p_opts" ]] && opt_specs+="${p_opts} "
-
-        _CONF_PKG_NAME["$conf_file"]="$p_name"
-        _CONF_PKG_BIN["$conf_file"]="$p_bin"
-        _CONF_PKG_DESC["$conf_file"]="$p_desc"
-        _CONF_PKG_SCOPE["$conf_file"]="$p_scope"
-
-        inst_specs="${inst_specs#"${inst_specs%%[![:space:]]*}"}"
-        inst_specs="${inst_specs%"${inst_specs##*[![:space:]]}"}"
-        _CONF_PKG_INSTALL["$conf_file"]="$inst_specs"
-
-        opt_specs="${opt_specs#"${opt_specs%%[![:space:]]*}"}"
-        opt_specs="${opt_specs%"${opt_specs##*[![:space:]]}"}"
-        _CONF_PKG_OPTS["$conf_file"]="$opt_specs"
-
-        if [[ "${_CONF_BASHRC_DIS["$pkg"]:-${_CONF_BASHRC_DIS["$target_key"]:-0}}" -ne 1 ]]; then
-            if [[ "${_CONF_BASHRC_MOD["$pkg"]:-}" == "override" ]]; then
-                _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$pkg"]:-}"
-            elif [[ -n "${_CONF_BASHRC_BUF["$pkg"]:-}" && "${_CONF_BASHRC_BUF["$pkg"]:-}" != "${_CONF_BASHRC_BUF["$target_key"]:-}" ]]; then
-                _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$target_key"]:-}${_CONF_BASHRC_BUF["$pkg"]}"
-            else
-                _CONF_BASHRC["$conf_file"]="${_CONF_BASHRC_BUF["$target_key"]:-}"
-            fi
-        else
-            _CONF_BASHRC["$conf_file"]=""
-        fi
-
-        if [[ "${_CONF_TMPL_DIS["$pkg"]:-${_CONF_TMPL_DIS["$target_key"]:-0}}" -ne 1 ]]; then
-            _CONF_TEMPLATES["$conf_file"]="${_CONF_TMPL_BUF["$pkg"]:-${_CONF_TMPL_BUF["$target_key"]:-}}"
-        else
-            _CONF_TEMPLATES["$conf_file"]=""
-        fi
-
-        _CONF_PARSED["$conf_file"]=1
+        _finalize_single_conf_cache "$conf_file"
     done
 }
 
@@ -761,10 +787,7 @@ _preload_manifest_file() {
 
     if [[ -z "${_CONF_PARSED["$mfile"]:-}" ]]; then
         _parse_single_conf_file "$mfile" "$default_name"
-        _CONF_PARSED["$mfile"]=1
-        local _fdir="${mfile%/*}"
-        [[ -d "$_fdir" ]] && _finalize_conf_caches "$_fdir"
-        [[ -d "$PACKAGES_DIR" && "$_fdir" != "$PACKAGES_DIR"* ]] && _finalize_conf_caches "$PACKAGES_DIR"
+        _finalize_single_conf_cache "$mfile"
     fi
 }
 
@@ -804,28 +827,25 @@ _package_is_active() {
     _get_opt needs "$rest" >/dev/null || true
     local needs_spec="$OPT_REPLY"
     if [[ -n "$needs_spec" ]]; then
+        local -a _needs_arr=()
         local need_item
-        local saved_ifs="$IFS"
-        IFS=','
-        for need_item in $needs_spec; do
+        IFS=',' read -ra _needs_arr <<< "$needs_spec"
+        for need_item in "${_needs_arr[@]}"; do
             need_item="${need_item#"${need_item%%[![:space:]]*}"}"
             need_item="${need_item%"${need_item##*[![:space:]]}"}"
             [[ -z "$need_item" ]] && continue
             if [[ "${_CONF_PKG_DISABLED["$need_item"]:-0}" -eq 1 || "${_CONF_PKG_DECLINED["$need_item"]:-0}" -eq 1 ]]; then
-                IFS="$saved_ifs"
                 return 1
             fi
             if _find_pkg_manifest "$need_item" >/dev/null 2>&1; then
                 local dep_conf="$REPLY"
                 if [[ -n "$dep_conf" && -n "${_CONF_PKG_OPTS["$dep_conf"]:-}" ]]; then
                     if ! _eval_cond "" "${_CONF_PKG_OPTS["$dep_conf"]}"; then
-                        IFS="$saved_ifs"
                         return 1
                     fi
                 fi
             fi
         done
-        IFS="$saved_ifs"
     fi
     return 0
 }
@@ -833,9 +853,10 @@ _package_is_active() {
 _get_opt() {
     local key="$1" opts="$2"
     OPT_REPLY=""
-    local re1="(^|[[:space:]])${key}:\"([^\"]+)\""
-    local re2="(^|[[:space:]])${key}:'([^']+)'"
-    local re3="(^|[[:space:]])${key}:([^[:space:]]+)"
+    local ekey="${key//./\\.}"
+    local re1="(^|[[:space:]])${ekey}:\"([^\"]*)\""
+    local re2="(^|[[:space:]])${ekey}:'([^']*)'"
+    local re3="(^|[[:space:]])${ekey}:([^[:space:]]+)"
     if [[ "$opts" =~ $re1 || "$opts" =~ $re2 || "$opts" =~ $re3 ]]; then
         OPT_REPLY="${BASH_REMATCH[2]}"
         printf '%s' "$OPT_REPLY"

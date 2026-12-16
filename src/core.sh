@@ -59,6 +59,8 @@ _refresh_path() {
         "$HOME/.local/bin" \
         "$HOME/bin" \
         "$HOME/.cargo/bin" \
+        "/opt/homebrew/bin" \
+        "/opt/homebrew/sbin" \
         "/usr/local/bin" \
         "/usr/local/sbin"; do
         case ":$PATH:" in
@@ -141,8 +143,9 @@ _cleanup() {
 
     # Clean tracked background children in batch
     if [[ ${#_TRACKED_CHILD_PIDS[@]} -gt 0 ]]; then
-        kill -TERM "${_TRACKED_CHILD_PIDS[@]}" 2>/dev/null || true
-        kill -KILL "${_TRACKED_CHILD_PIDS[@]}" 2>/dev/null || true
+        kill -TERM ${_TRACKED_CHILD_PIDS[@]+"${_TRACKED_CHILD_PIDS[@]}"} 2>/dev/null || true
+        sleep 0.1 2>/dev/null || true
+        kill -KILL ${_TRACKED_CHILD_PIDS[@]+"${_TRACKED_CHILD_PIDS[@]}"} 2>/dev/null || true
         _TRACKED_CHILD_PIDS=()
     fi
 
@@ -154,7 +157,7 @@ _cleanup() {
         rm -rf "$_BUNDLE_WORKDIR"
     fi
     if [[ ${#_TRACKED_TMP_FILES[@]} -gt 0 ]]; then
-        rm -f "${_TRACKED_TMP_FILES[@]}" 2>/dev/null || true
+        rm -f ${_TRACKED_TMP_FILES[@]+"${_TRACKED_TMP_FILES[@]}"} 2>/dev/null || true
         _TRACKED_TMP_FILES=()
     fi
     if [[ "$code" -ne 0 ]]; then
@@ -173,26 +176,43 @@ trap '_cleanup 143; trap - TERM; kill -TERM "$$"' TERM
 # Sudo privilege management
 # ---------------------------------------------------------------------------
 _sudo() {
-    if [[ "$(id -u)" -eq 0 ]]; then "$@"; else sudo "$@"; fi
+    if (( EUID == 0 )); then "$@"; else sudo "$@"; fi
+}
+
+_stop_sudo_keepalive() {
+    if [[ -n "${SUDO_PID:-}" ]]; then
+        kill "$SUDO_PID" 2>/dev/null || true
+        SUDO_PID=""
+    fi
 }
 
 _acquire_sudo() {
     local target_pm="${1:-package manager}"
-    [[ "$(id -u)" -eq 0 ]] && return 0
+    (( EUID == 0 )) && return 0
     [[ "$target_pm" == "unknown" ]] && return 0
     [[ "$DRY_RUN" == true ]] && return 0
 
     if [[ -n "${SUDO_PID:-}" ]] && kill -0 "$SUDO_PID" 2>/dev/null; then
         return 0
     fi
-    [[ -n "${SUDO_PID:-}" ]] && kill "$SUDO_PID" 2>/dev/null || true
+    _stop_sudo_keepalive
 
     if ! sudo -n true 2>/dev/null; then
         log_info "Requesting sudo access for ${target_pm}."
         sudo -v || { log_error "Sudo authentication failed."; exit 1; }
     fi
 
-    (while true; do sudo -n true 2>/dev/null; sleep 60; kill -0 "$$" 2>/dev/null || exit; done) &
+    (
+        sp=""
+        trap '[[ -n "$sp" ]] && kill "$sp" 2>/dev/null || true; exit 0' TERM INT
+        while true; do
+            sudo -n true 2>/dev/null || true
+            sleep 60 &
+            sp=$!
+            wait "$sp" 2>/dev/null || true
+            kill -0 "$$" 2>/dev/null || exit 0
+        done
+    ) &
     SUDO_PID=$!
 }
 

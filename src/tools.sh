@@ -24,24 +24,22 @@ _format_manifest() {
     local cfg
     for cfg in "${targets[@]}"; do
         [[ -f "$cfg" ]] || continue
-        local tmp_cfg
         if [[ "$mode" == "--check-only" ]]; then
-            tmp_cfg="$(umask 077 && mktemp "${TMPDIR:-/tmp}/rigrc_fmt_XXXXXX")"
-        else
-            tmp_cfg="$(umask 077 && mktemp "${cfg}.XXXXXX")"
+            if grep -q '[[:space:]]$' "$cfg" 2>/dev/null || { [[ -s "$cfg" ]] && [[ -n "$(tail -c 1 "$cfg" 2>/dev/null)" ]]; }; then
+                unformatted=$((unformatted + 1))
+            fi
+            continue
         fi
+        local tmp_cfg
+        tmp_cfg="$(umask 077 && mktemp "${cfg}.XXXXXX")"
         _TRACKED_TMP_FILES+=("$tmp_cfg")
         sed 's/[[:space:]]*$//' "$cfg" > "$tmp_cfg"
         [[ -n "$(tail -c 1 "$tmp_cfg" 2>/dev/null)" ]] && echo "" >> "$tmp_cfg"
 
         if ! cmp -s "$cfg" "$tmp_cfg"; then
-            if [[ "$mode" == "--check-only" ]]; then
-                unformatted=$((unformatted + 1))
-            else
-                chmod 644 "$tmp_cfg" 2>/dev/null || true
-                mv "$tmp_cfg" "$cfg"
-                log_success "Formatted $(basename "$cfg")"
-            fi
+            chmod 644 "$tmp_cfg" 2>/dev/null || true
+            mv "$tmp_cfg" "$cfg"
+            log_success "Formatted ${cfg##*/}"
         fi
         rm -f "$tmp_cfg"
     done
@@ -125,14 +123,14 @@ _lint_manifest() {
     done
     if [[ -n "${CONFIG_FILE:-}" && -f "${CONFIG_FILE:-}" ]]; then
         local already_in=false
-        for c in "${cfg_list[@]}"; do
+        for c in ${cfg_list[@]+"${cfg_list[@]}"}; do
             [[ "$c" == "$CONFIG_FILE" ]] && already_in=true && break
         done
         [[ "$already_in" == false ]] && cfg_list+=("$CONFIG_FILE")
     fi
 
     local cfg
-    for cfg in "${cfg_list[@]}"; do
+    for cfg in ${cfg_list[@]+"${cfg_list[@]}"}; do
         local fname
         fname="$(basename "$cfg")"
 
@@ -198,7 +196,7 @@ _lint_manifest() {
         read -ra _ig_arr <<< "${raw_ig//,/ }"
         for g in "${_ig_arr[@]}"; do
             [[ -z "$g" ]] && continue
-            if [[ " ${valid_groups[*]} " != *" $g "* ]]; then
+            if [[ " ${valid_groups[*]+"${valid_groups[*]}"} " != *" $g "* ]]; then
                 log_error "Configuration references unknown package group: '$g'"
                 errors=$((errors + 1))
             fi
@@ -330,10 +328,12 @@ _doctor_check() {
 
     if command -v curl >/dev/null 2>&1; then
         local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
-        local -a gh_auth=()
-        [[ -n "$token" ]] && gh_auth=(-H "Authorization: Bearer $token")
         local gh_resp
-        gh_resp="$(curl --proto '=https' --tlsv1.2 -sSL -i --connect-timeout 3 --max-time 5 "${gh_auth[@]}" https://api.github.com/rate_limit 2>/dev/null || true)"
+        if [[ -n "$token" ]]; then
+            gh_resp="$(curl --proto '=https' --tlsv1.2 -sSL -i --connect-timeout 3 --max-time 5 -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") https://api.github.com/rate_limit 2>/dev/null || true)"
+        else
+            gh_resp="$(curl --proto '=https' --tlsv1.2 -sSL -i --connect-timeout 3 --max-time 5 https://api.github.com/rate_limit 2>/dev/null || true)"
+        fi
         if [[ -n "$gh_resp" ]]; then
             local rem_limit="" total_limit=""
             if [[ "$gh_resp" =~ [Xx]-[Rr]atelimit-[Rr]emaining:[[:space:]]*([0-9]+) ]]; then
@@ -470,13 +470,21 @@ _clean_broken_symlinks() {
         if [[ ! -e "$link" ]]; then
             target_l="$(readlink "$link" 2>/dev/null || true)"
             if [[ "$target_l" == "$DOTFILES_DIR"* || "$target_l" == *"/.dotfiles/"* ]]; then
-                log_info "Removing broken symlink: ${link}"
-                rm -f "$link"
+                if [[ "$DRY_RUN" == true ]]; then
+                    log_action "Would remove broken symlink: ${link}"
+                else
+                    log_info "Removing broken symlink: ${link}"
+                    rm -f "$link"
+                fi
                 count=$((count + 1))
             fi
         fi
     done < <(find "$HOME" -maxdepth 1 -type l -print0 2>/dev/null; [[ -d "${XDG_CONFIG_HOME:-$HOME/.config}" ]] && find "${XDG_CONFIG_HOME:-$HOME/.config}" -maxdepth 4 -type l -print0 2>/dev/null)
-    log_success "Removed ${count} broken symlink(s)."
+    if [[ "$DRY_RUN" == true ]]; then
+        log_action "Dry-run: would remove ${count} broken symlink(s)."
+    else
+        log_success "Removed ${count} broken symlink(s)."
+    fi
     exit 0
 }
 
@@ -511,7 +519,7 @@ _export_diagnostics() {
   "environment": "$(_json_escape "$env_val")",
   "bash_version": "$(_json_escape "$BASH_VERSION")",
   "failed_packages": [
-$(local i=0; for fp in "${_FAILED_PACKAGES[@]}"; do
+$(local i=0; for fp in ${_FAILED_PACKAGES[@]+"${_FAILED_PACKAGES[@]}"}; do
     local r="${_FAILURE_REASONS["$fp"]:-unknown}"
     [[ $i -gt 0 ]] && printf ',\n'
     printf '    {"package": "%s", "reason": "%s"}' "$(_json_escape "$fp")" "$(_json_escape "$r")"
