@@ -125,7 +125,7 @@ _run_script() {
     command -v timeout >/dev/null 2>&1 && runner=(timeout "${timeout_val}")
     local s_rc=0
     _refresh_path
-    _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "$label" "${runner[@]}" bash -c "set -o pipefail; $raw_cmd" || s_rc=$?
+    _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "$label" "${runner[@]}" bash -c "set -o pipefail; $raw_cmd" </dev/null || s_rc=$?
     if [[ $s_rc -eq 124 && -z "${_LAST_CMD_ERROR:-}" ]]; then
         _LAST_CMD_ERROR="Command timed out after ${timeout_val}s"
     fi
@@ -356,7 +356,7 @@ _install_single_package() {
             scmd="brew install ${brew_spec}"
         elif [[ -n "$skill_spec" ]]; then
             provider="skill"
-            scmd="if command -v bunx >/dev/null 2>&1; then bunx skills add ${skill_spec} -g -y; elif command -v npx >/dev/null 2>&1; then npx -y skills add ${skill_spec} -g -y; else echo 'skills: bunx or npx (bun/node) is required' >&2; exit 1; fi"
+            scmd="if command -v bunx >/dev/null 2>&1; then CI=true bunx skills add ${skill_spec} -g -y </dev/null; elif command -v npx >/dev/null 2>&1; then CI=true npx -y skills add ${skill_spec} -g -y </dev/null; else echo 'skills: bunx or npx (bun/node) is required' >&2; exit 1; fi"
         fi
     fi
 
@@ -845,7 +845,7 @@ _install_skills() {
     fi
 
     for sk in "${skill_list[@]}"; do
-        if _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "skill: ${sk}" "${runner[@]}" skills add "$sk" -g -y; then
+        if _run_retry "$MAX_RETRIES" "$RETRY_DELAY" "skill: ${sk}" env CI=true "${runner[@]}" skills add "$sk" -g -y </dev/null; then
             log_success "skill: ${sk}"
         else
             log_warn "Failed to install skill '${sk}'."
