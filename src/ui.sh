@@ -675,9 +675,9 @@ _run_with_spinner() {
         cmd_log="$(mktemp "${TMPDIR:-/tmp}/dotfiles_cmd_XXXXXX")"
         _TRACKED_TMP_FILES+=("$cmd_log")
         if [[ "${VERBOSE:-false}" == true ]]; then
-            "$@" 2>&1 | tee "$cmd_log" || rc=${PIPESTATUS[0]}
+            "$@" </dev/null 2>&1 | tee "$cmd_log" || rc=${PIPESTATUS[0]}
         else
-            "$@" > "$cmd_log" 2>&1 || rc=$?
+            "$@" </dev/null > "$cmd_log" 2>&1 || rc=$?
         fi
         if [[ $rc -ne 0 ]]; then
             _LAST_CMD_ERROR="$(_extract_last_error "$cmd_log")"
@@ -702,10 +702,10 @@ _run_with_spinner() {
     local pid
 
     local cmd_log
-    cmd_log="$(mktemp "${TMPDIR:-/tmp}/dotfiles_cmd_XXXXXX.log" 2>/dev/null || mktemp)"
+    cmd_log="$(mktemp "${TMPDIR:-/tmp}/dotfiles_cmd_XXXXXX")"
     _TRACKED_TMP_FILES+=("$cmd_log")
 
-    "$@" > "$cmd_log" 2>&1 &
+    "$@" </dev/null > "$cmd_log" 2>&1 &
     pid=$!
     _TRACKED_CHILD_PIDS+=("$pid")
 
@@ -782,8 +782,8 @@ _run_with_spinner() {
     fi
     rm -f "$cmd_log" 2>/dev/null || true
     local _ntf=() _tf
-    for _tf in "${_TRACKED_TMP_FILES[@]}"; do [[ "$_tf" != "$cmd_log" ]] && _ntf+=("$_tf"); done
-    _TRACKED_TMP_FILES=("${_ntf[@]}")
+    for _tf in ${_TRACKED_TMP_FILES[@]+"${_TRACKED_TMP_FILES[@]}"}; do [[ "$_tf" != "$cmd_log" ]] && _ntf+=("$_tf"); done
+    _TRACKED_TMP_FILES=(${_ntf[@]+"${_ntf[@]}"})
     return $rc
 }
 

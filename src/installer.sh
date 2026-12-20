@@ -125,9 +125,13 @@ _run_script() {
     fi
     local runner=()
     if command -v timeout >/dev/null 2>&1; then
-        runner=(timeout "${timeout_val}")
+        if timeout -k 1 1 true >/dev/null 2>&1; then
+            runner=(timeout -k 10 "${timeout_val}")
+        else
+            runner=(timeout "${timeout_val}")
+        fi
     elif command -v gtimeout >/dev/null 2>&1; then
-        runner=(gtimeout "${timeout_val}")
+        runner=(gtimeout -k 10 "${timeout_val}")
     fi
     local s_rc=0
     _refresh_path
